@@ -203,6 +203,13 @@ class Config:
         "rtc_sync.py",
         "services/teslausb-rtc-sync.service",
         "services/teslausb-rtc-sync.timer",
+        # Tailscale TUN 数据面自愈（2026-12-01）：hardware_watchdog 的 TUN 健康检测，
+        # 以及「等 wlan0 拿到 IP 再启动 tailscaled」的脚本与 drop-in。
+        # 后两者最终装在 /usr/local/bin 与 /etc/systemd/system/tailscaled.service.d/，
+        # 由 watchdog 启动时的 ensure_tailscale_wait_unit() 从版本目录同步过去——
+        # 不进白名单的话，升级后新版本目录里没有源文件，开机等待会静默失效。
+        "services/wait-wlan-ip.sh",
+        "services/tailscaled-wait-wlan.conf",
         # requirements (2026-07-26 v0.3.0 — 升级包必须包含，否则新 venv 无依赖)
         "requirements.txt",
         # boombox + lightshow + wrap + license_plate (2026-07-26 — app_helpers.py 依赖)

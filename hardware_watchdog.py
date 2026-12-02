@@ -94,6 +94,31 @@ NET_REBOOT_VERIFY_S = 600          # 重启后多久仍无网，算「这次重�
 NET_REBOOT_STAMP_FILE = "/opt/radxa_data/teslausb/data/watchdog_net_reboot_at"
 GUARD_STATUS_FILE = "/opt/radxa_data/teslausb/data/guard_status.json"
 
+# ── Tailscale TUN 自愈（2026-12-01，同一缺陷两次复发后新增）──────────
+# 现象：tailscale0 丢失 100.x 地址与 100.64.0.0/10 路由 → 所有 100.x 的 TCP
+# 全部黑洞（Web / SSH 都打不开），但三个「健康信号」全假：
+#   BackendState=Running、systemctl 显示 active、`tailscale ping` 还能通
+#   （ping 走 tailscaled 内部 TSMP，不经过 TUN）。
+# 唯一可信判据：`ip -4 addr show tailscale0` 里有没有 `inet 100.`。
+#
+# 已实证两条触发路径，同一处缺陷：
+#   · 运行中 wlan0 抖动 → tailscaled "Clearing router settings" 后只做
+#     "major, rebinding"（重建对端端点），不重建 router
+#   · 开机竞态 → tailscaled 在 wlan0 拿到 IP 之前启动，"Bringing router up"
+#     失败（只拿到 fe80::），wlan0 起来后同样只做 rebinding
+# 所以只能由外部检测 + restart tailscaled 兜底。
+TAILSCALE_HEAL_CONFIRM = 2        # 连续命中几次才动手（实际 interval=5s → 约 10 秒）
+TAILSCALE_HEAL_COOLDOWN = 300      # 两次自愈的最小间隔（秒），防重启风暴
+
+# 「等 wlan0 拿到 IP 再启动 tailscaled」单元的源与目标位置。
+# 源随升级包分发到版本目录 services/；升级只替换版本目录，/usr/local/bin 与
+# /etc/systemd/system 不会自动更新，所以每次 watchdog 启动时同步一次（幂等）。
+# drop-in 用的是 `ExecStartPre=-/usr/local/bin/wait-wlan-ip.sh`（带 `-`），
+# 即便本同步失败、脚本缺失，tailscaled 仍能正常启动，不会造成设备失联。
+TAILSCALE_UNIT_SRC_DIR = "/opt/radxa_data/teslausb/services"
+TAILSCALE_WAIT_SCRIPT_DST = "/usr/local/bin/wait-wlan-ip.sh"
+TAILSCALE_DROPIN_DST = "/etc/systemd/system/tailscaled.service.d/10-wait-wlan.conf"
+
 
 class HardwareWatchdog:
     """硬件看门狗监控器"""
@@ -107,6 +132,10 @@ class HardwareWatchdog:
         self._net_fail_streak = 0
         # v0.3.1.91：本次启动是否已判定过「上次网络重启是否有效」（每次启动只判一次）
         self._reboot_verified = False
+        # 2026-12-01：Tailscale TUN 数据面自愈计数与上次自愈时间
+        self._ts_bad_streak = 0
+        self._ts_last_heal = 0.0
+        self._ts_cooldown_noticed = False
         self.status = {
             "healthy": True,
             "last_check": None,
@@ -334,6 +363,173 @@ class HardwareWatchdog:
         except Exception as e:
             logger.error("检查 Web 服务失败: %s", e)
             return False
+
+    def check_tailscale_tun(self) -> Tuple[bool, str]:
+        """检测 tailscaled 的 TUN 数据面是否可用（2026-12-01）。
+
+        判据全部来自内核（`ip`），**不调 `tailscale` CLI** —— 故障时 CLI 会挂住。
+        三个前置条件必须同时成立才算「该有 TUN 却坏了」，否则跳过（防误判成重启风暴）：
+          1. tailscaled 在跑（未安装 / 人为停用 → 不归本检查管）
+          2. 本机有默认路由（设备真没网时重启也没用）
+          3. tailscale0 接口存在（未登录 / `tailscale down` / userspace 模式下
+             根本不会建这个接口，此时判坏会每 5 分钟无意义重启一次）
+
+        地址与路由都要查：只查地址会漏掉「地址在、table 52 路由丢」的变体
+        （2026-11-30 / 12-01 两次事故里 table 52 都是空的）。
+        """
+        try:
+            r = subprocess.run(["systemctl", "is-active", "tailscaled"],
+                               capture_output=True, text=True, timeout=5)
+            if r.returncode != 0:
+                return True, "tailscaled 未运行，跳过"
+
+            r = subprocess.run(["ip", "-4", "route", "show", "default"],
+                               capture_output=True, text=True, timeout=5)
+            if "default" not in r.stdout:
+                return True, "无默认路由（设备未联网），跳过"
+
+            r = subprocess.run(["ip", "link", "show", "tailscale0"],
+                               capture_output=True, text=True, timeout=5)
+            if r.returncode != 0:
+                return True, "tailscale0 接口不存在（未启用），跳过"
+
+            r = subprocess.run(["ip", "-4", "addr", "show", "tailscale0"],
+                               capture_output=True, text=True, timeout=5)
+            if "inet 100." not in r.stdout:
+                return False, "tailscale0 丢失 100.x 地址（TUN 数据面挂起）"
+
+            # 地址在但路由丢是同一故障的变体，必须一起查。
+            # 注意：不能匹配 "100.64.0.0/10" —— 实测这台设备 table 52 里是逐 peer 的
+            # /32 路由（12.127.12.0/24、100.75.189.120 dev tailscale0 ...），
+            # 没有聚合条目；故障时整张表是**空**的。所以判据是「有没有 tailscale0 路由」。
+            r = subprocess.run(["ip", "-4", "route", "show", "table", "52"],
+                               capture_output=True, text=True, timeout=5)
+            if "dev tailscale0" not in r.stdout:
+                return False, "table 52 无 tailscale0 路由（TUN 路由丢失）"
+            return True, "TUN 正常"
+        except Exception as e:
+            return True, "检测异常跳过: %s" % e
+
+    def _pet_if_active(self) -> None:
+        """补喂一次硬件看门狗（硬件超时 16s，健康检查/自愈都可能超过它）。"""
+        if self.watchdog_fd is not None:
+            self.pet_watchdog()
+
+    def heal_tailscale_if_needed(self) -> None:
+        """TUN 数据面自愈：连续命中 → restart tailscaled，带冷却。
+
+        不改变健康判定、不计入 max_failures；但**会占用主循环时间**，
+        所以动作前后必须补喂硬件看门狗，否则「修 TUN」反而触发整机复位。
+
+        restart 用 `--no-block`：立即返回、由 systemd 异步重启。理由：
+        tailscaled 的 ExecStartPre 最多等 wlan0 60 秒，同步等待必然撑爆
+        16 秒硬件窗口；异步提交后，重启结果由下一轮 check 自然验证。
+        """
+        ok, reason = self.check_tailscale_tun()
+        if ok:
+            if self._ts_bad_streak:
+                logger.info("Tailscale TUN 已恢复正常")
+            self._ts_bad_streak = 0
+            self._ts_cooldown_noticed = False
+            return
+
+        self._ts_bad_streak += 1
+        if self._ts_bad_streak >= TAILSCALE_HEAL_CONFIRM:
+            logger.warning("Tailscale TUN 确认异常: %s", reason)
+        else:
+            # 首轮只记 info：单次抖动不值得 warning，也避免异常态刷屏
+            logger.info("Tailscale TUN 疑似异常 (%d/%d): %s",
+                        self._ts_bad_streak, TAILSCALE_HEAL_CONFIRM, reason)
+            return
+
+        left = TAILSCALE_HEAL_COOLDOWN - (time.time() - self._ts_last_heal)
+        if left > 0:
+            # 冷却期内只观察不动作：计数归零（下轮重新累计），日志只打一次防刷屏
+            if not self._ts_cooldown_noticed:
+                logger.warning("Tailscale 自愈进入冷却（剩余 %d 秒），期间只观察", int(left))
+                self._ts_cooldown_noticed = True
+            self._ts_bad_streak = 0
+            return
+        self._ts_cooldown_noticed = False
+
+        logger.warning("重启 tailscaled 以重建 tailscale0 地址与路由")
+        self._pet_if_active()
+        try:
+            r = subprocess.run(["systemctl", "--no-block", "restart", "tailscaled"],
+                               capture_output=True, text=True, timeout=30, check=False)
+            if r.returncode == 0:
+                logger.info("已提交 tailscaled 重启（--no-block，异步生效）")
+            else:
+                logger.error("提交 tailscaled 重启失败，返回 %d: %s",
+                             r.returncode, (r.stderr or "").strip()[:200])
+        except Exception as e:
+            logger.error("提交 tailscaled 重启失败: %s", e)
+        finally:
+            self._ts_last_heal = time.time()
+            self._ts_bad_streak = 0
+            self._pet_if_active()
+
+    def ensure_tailscale_wait_unit(self) -> None:
+        """同步「等 wlan0 拿到 IP」的脚本与 drop-in（幂等，2026-12-01）。
+
+        源文件随升级包发到版本目录 services/，但 /usr/local/bin 与
+        /etc/systemd/system/tailscaled.service.d/ 属于系统路径，升级不会碰，
+        所以每次守护进程启动时比对内容、不一致才覆盖。
+
+        任何异常都不向上抛：drop-in 用 `ExecStartPre=-...`，本函数失败最多让
+        「开机等待」失效（退化为原行为），绝不影响 tailscaled 启动。
+        """
+        pairs = [
+            (os.path.join(TAILSCALE_UNIT_SRC_DIR, "wait-wlan-ip.sh"),
+             TAILSCALE_WAIT_SCRIPT_DST, 0o755),
+            (os.path.join(TAILSCALE_UNIT_SRC_DIR, "tailscaled-wait-wlan.conf"),
+             TAILSCALE_DROPIN_DST, 0o644),
+        ]
+        changed = False
+        for src, dst, mode in pairs:
+            try:
+                if not os.path.exists(src):
+                    logger.warning("Tailscale 单元源文件缺失，跳过: %s", src)
+                    continue
+                need = True
+                if os.path.exists(dst):
+                    try:
+                        with open(src, "rb") as f1, open(dst, "rb") as f2:
+                            need = f1.read() != f2.read()
+                    except Exception:
+                        need = True
+                if not need:
+                    continue
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                # 原子写（M114/M122）：写同目录临时文件再 os.replace，
+                # 避免掉电/硬件复位时在 /etc/systemd 或 /usr/local/bin 留下半截文件。
+                fd, tmp = tempfile.mkstemp(dir=os.path.dirname(dst),
+                                           prefix=".tmp-tsunit-")
+                try:
+                    with os.fdopen(fd, "wb") as out, open(src, "rb") as fin:
+                        shutil.copyfileobj(fin, out)
+                        out.flush()
+                        os.fsync(out.fileno())
+                    os.chmod(tmp, mode)
+                    os.replace(tmp, dst)
+                except Exception:
+                    try:
+                        os.unlink(tmp)
+                    except OSError:
+                        pass
+                    raise
+                changed = True
+                logger.info("已同步 Tailscale 单元文件: %s", dst)
+            except Exception as e:
+                logger.error("同步 %s 失败（不影响 tailscaled 启动）: %s", dst, e)
+
+        if changed:
+            try:
+                subprocess.run(["systemctl", "daemon-reload"],
+                               capture_output=True, text=True, timeout=5, check=False)
+                logger.info("daemon-reload 完成（tailscaled 单元已更新，下次启动生效）")
+            except Exception as e:
+                logger.error("daemon-reload 失败: %s", e)
 
     def _net_fatal_allowed(self) -> Tuple[bool, str]:
         """网络判死的护栏。返回 (是否允许, 否决原因)。
@@ -694,15 +890,29 @@ class HardwareWatchdog:
                     self.pet_watchdog()
                 time.sleep(min(interval, remaining))
 
+        # 同步 Tailscale「等 wlan0 拿到 IP」单元（幂等；升级换版本目录后需重装）
+        # 前后补喂狗：内容变更时会触发 daemon-reload，不能让它吃掉 16s 硬件窗口。
+        # 整段包 try：本函数位于主循环 try/finally 之外，异常逃逸会跳过 magic close（M107）。
+        self._pet_if_active()
+        try:
+            self.ensure_tailscale_wait_unit()
+        except Exception as e:
+            logger.error("同步 Tailscale 单元异常（已忽略）: %s", e)
+        self._pet_if_active()
+
         consecutive_failures = 0
         max_failures = 3
-        want_reboot = False
+        # 复位意图统一记在 self._want_reboot（信号处理器与 finally 都读它）。
+        # 历史缺陷：这里曾有同名局部变量 `want_reboot = False`，之后再未赋值，
+        # 导致 `if want_reboot` / `if not want_reboot` 全部恒为固定值 →
+        # 软重启分支成死代码、finally 总是 magic close，
+        # 外部重启请求 / 连续 3 次不健康 / 网络判死 三条复位路径**全部失效**（2026-12-02 修复）。
 
         try:
             while True:
                 try:
                     # 已决定重启，不再喂狗，等待硬件看门狗超时
-                    if want_reboot:
+                    if self._want_reboot:
                         logger.info("已触发重启条件，等待硬件看门狗超时复位（16秒）...")
                         time.sleep(20)  # 等待超过16秒，让硬件复位
                         logger.warning("硬件看门狗未触发，执行软重启")
@@ -724,7 +934,7 @@ class HardwareWatchdog:
                     # 关键：检查完成后立即再喂一次狗。
                     # 健康检查含多个子进程（curl/ping/systemctl），可能耗时 >10s，
                     # 若等到 sleep(interval) 之后才喂，累计间隔可能超过 16s 硬件窗口 → 误触发硬件重启。
-                    if watchdog_active and not want_reboot:
+                    if watchdog_active and not self._want_reboot:
                         self.pet_watchdog()
 
                     if status["healthy"]:
@@ -756,6 +966,13 @@ class HardwareWatchdog:
                             # 不喂狗、不关闭看门狗，让硬件看门狗超时触发重启
                             self._want_reboot = True
 
+                    # Tailscale TUN 自愈（2026-12-01）：不进健康判定，但会占用时间，
+                    # 前后各补喂一次狗，避免「修 TUN」自己撑爆 16s 硬件窗口造成整机复位
+                    if not self._want_reboot:
+                        self._pet_if_active()
+                        self.heal_tailscale_if_needed()
+                        self._pet_if_active()
+
                     time.sleep(interval)
 
                 except Exception as e:
@@ -775,15 +992,15 @@ class HardwareWatchdog:
                         self._want_reboot = True
 
                     # 如果还没触发重启，等待下次检查
-                    if not want_reboot:
+                    if not self._want_reboot:
                         time.sleep(interval)
 
         except KeyboardInterrupt:
             logger.info("收到退出信号，停止看门狗")
         finally:
             # 只有正常退出时才关闭看门狗
-            # 如果 want_reboot=True（触发重启），不关闭看门狗，让硬件超时复位
-            if not want_reboot:
+            # 如果 self._want_reboot（触发重启），不关闭看门狗，让硬件超时复位
+            if not self._want_reboot:
                 logger.info("看门狗守护进程退出，安全关闭看门狗")
                 self.stop_watchdog()
 
