@@ -1204,7 +1204,10 @@ RTC_TIMER = "teslausb-rtc-sync.timer"
 # v0.3.1.96 / 方案 J2+J3+J4：journald 自愈与参数调优
 JHEAL_SVC = "teslausb-journald-heal.service"
 JHEAL_SVC_DST = "/etc/systemd/system/" + JHEAL_SVC
-JOURNALD_TUNING_DST = "/etc/systemd/journald.conf.d/50-a7z-tuning.conf"
+# 注意文件名要排在既有的 `99-a7z-limits.conf` **之后**：journald 的 drop-in 按
+# 文件名字典序生效，后者覆盖前者。't' > 'l'，所以 99-a7z-tuning.conf 的
+# SystemMaxFileSize=16M 能盖住 limits 里的 64M（2026-12-10 真机核对发现）。
+JOURNALD_TUNING_DST = "/etc/systemd/journald.conf.d/99-a7z-tuning.conf"
 
 # v0.3.1.66（M106）：升级/开机后必须让**全部**本项目服务跑上新代码。
 # 这几个原先既不在升级后置钩子里、也不在启动期自愈里，于是会一直运行
@@ -1518,7 +1521,8 @@ def _ensure_journald_tuning():
         "# A7Z v0.3.1.96（2026-12-04 journald 静默停写事故后新增）\n"
         "# 默认 5min；缩到 30s，把「复位瞬间未落盘窗口」缩短 10 倍\n"
         "SyncIntervalSec=30s\n"
-        "# 单文件 64M -> 16M：损坏时最多丢 16M（总量仍由既有 drop-in 控制）\n"
+        "# 本文件排在 99-a7z-limits.conf 之后，**有意覆盖**其中的 SystemMaxFileSize=64M：\n"
+        "# 单文件 16M 让「损坏时最多丢 16M」；总量 SystemMaxUse=600M 仍由 limits 负责\n"
         "SystemMaxFileSize=16M\n"
     )
     try:
@@ -1545,9 +1549,47 @@ def _ensure_journald_tuning():
                            timeout=25)
         if rc != 0:
             return False, f"写入 {JOURNALD_TUNING_DST} 但重启 journald 失败: {err}"
-        return True, "已写入 journald 调优（SyncIntervalSec=30s / 单文件 16M）并重启 journald"
+
+        # 回读**最终合并值**：写完不算数，被后续 drop-in 覆盖才算白干
+        # （2026-12-10 真机就是 50-a7z-tuning.conf 被 99-a7z-limits.conf 覆盖）
+        eff = _journald_effective_values()
+        bad = []
+        if eff.get("SyncIntervalSec") != "30s":
+            bad.append("SyncIntervalSec=%s" % eff.get("SyncIntervalSec"))
+        if eff.get("SystemMaxFileSize") != "16M":
+            bad.append("SystemMaxFileSize=%s" % eff.get("SystemMaxFileSize"))
+        if bad:
+            return False, ("journald 调优未生效（被其它 drop-in 覆盖？实际值：%s）"
+                           % ", ".join(bad))
+        return True, ("已写入 journald 调优并重启（生效值 SyncIntervalSec=30s / "
+                      "SystemMaxFileSize=16M）")
     except Exception as e:
         return False, f"journald 调优异常: {e}"
+
+
+def _journald_effective_values() -> dict:
+    """读 journald 的**最终合并配置**（同名键取最后一次出现 = 生效值）。
+
+    drop-in 按文件名字典序叠加，后出现的覆盖前面的 —— 只检查「我写的文件」
+    无法发现被别的文件盖掉。`systemd-analyze cat-config` 不存在时返回空 dict，
+    调用方按「无法验证」处理（只提示，不当作失败）。
+    """
+    try:
+        rc, out, _e = _run(["systemd-analyze", "cat-config",
+                            "systemd/journald.conf"], timeout=20)
+        if rc != 0 or not out:
+            return {}
+        d = {}
+        for line in out.splitlines():
+            s = line.strip()
+            if not s or s.startswith("#") or s.startswith(";"):
+                continue
+            if "=" in s:
+                k, v = s.split("=", 1)
+                d[k.strip()] = v.strip()
+        return d
+    except Exception:
+        return {}
 
 
 def _jheal_ran_this_boot() -> bool:
