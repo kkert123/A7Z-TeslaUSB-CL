@@ -1,0 +1,23 @@
+[Unit]
+Description=TeslaUSB A7Z journald Self-Heal (verify / isolate / rotate / probe)
+Documentation=https://github.com/kkert123/A7Z-TeslaUSB-CL
+# journald 必须已在跑；只用 Wants（不建立硬依赖，journald 起不来也不该阻断本单元）
+After=systemd-journald.service local-fs.target
+Wants=systemd-journald.service
+# 只有持久化归档存在时才需要「隔离损坏文件」
+ConditionPathIsDirectory=/var/log/journal
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+WorkingDirectory=/opt/radxa_data/teslausb
+# verify 扫 600MB 归档可能几十秒，留足余量；超时后 systemd 只记失败，不影响开机的其他单元
+TimeoutStartSec=180
+ExecStart=/usr/bin/python3 -u /opt/radxa_data/teslausb/journald_heal.py
+# 走普通文件而不是 journal：本单元的职责恰是「journal 可能写不进去」
+StandardOutput=append:/var/log/teslausb-journald-heal.log
+StandardError=append:/var/log/teslausb-journald-heal.log
+
+[Install]
+WantedBy=multi-user.target

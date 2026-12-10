@@ -1201,6 +1201,11 @@ KLOG_SVC_DST = "/etc/systemd/system/" + KLOG_SVC
 RTC_SVC = "teslausb-rtc-sync.service"
 RTC_TIMER = "teslausb-rtc-sync.timer"
 
+# v0.3.1.96 / 方案 J2+J3+J4：journald 自愈与参数调优
+JHEAL_SVC = "teslausb-journald-heal.service"
+JHEAL_SVC_DST = "/etc/systemd/system/" + JHEAL_SVC
+JOURNALD_TUNING_DST = "/etc/systemd/journald.conf.d/50-a7z-tuning.conf"
+
 # v0.3.1.66（M106）：升级/开机后必须让**全部**本项目服务跑上新代码。
 # 这几个原先既不在升级后置钩子里、也不在启动期自愈里，于是会一直运行
 # 「已被删除的旧版本目录」中的代码（判据：`readlink /proc/<pid>/cwd`）——
@@ -1491,6 +1496,141 @@ def _refresh_project_services():
     return None, ""
 
 
+def _ensure_journald_tuning():
+    """启动期幂等自愈（v0.3.1.96 / 方案 J3+J4）——写 journald 参数 drop-in。
+
+    背景（2026-12-04 事故）：硬复位打断 journal 写入 → `system.journal` 损坏 →
+    下次启动新建失败 → `system_journal` 句柄 NULL → 静默丢全部 `_UID=0` 日志。
+    这里把「复位时未落盘窗口」和「单文件损坏损失面」同时压小：
+
+      · SyncIntervalSec=30s   默认 5min → 缩短 10 倍（每 30s 一次 fsync，
+                              按当前日志量负担可忽略）
+      · SystemMaxFileSize=16M 默认（本项目此前设 64M）→ 16M，损坏最多丢 16M
+
+    只在内容变化时写 + restart journald（约 1s 短暂停写）。
+    总量上限（SystemMaxUse=600M）由既有 drop-in 负责，本文件**不重复设置**，
+    避免两个文件对同一参数各说一套。
+
+    返回 (ok, msg)：True 已处理 / None 无需处理 / False 失败（警告不阻断）。
+    """
+    want = (
+        "[Journal]\n"
+        "# A7Z v0.3.1.96（2026-12-04 journald 静默停写事故后新增）\n"
+        "# 默认 5min；缩到 30s，把「复位瞬间未落盘窗口」缩短 10 倍\n"
+        "SyncIntervalSec=30s\n"
+        "# 单文件 64M -> 16M：损坏时最多丢 16M（总量仍由既有 drop-in 控制）\n"
+        "SystemMaxFileSize=16M\n"
+    )
+    try:
+        have = ""
+        if os.path.isfile(JOURNALD_TUNING_DST):
+            try:
+                with open(JOURNALD_TUNING_DST, "r", encoding="utf-8") as f:
+                    have = f.read()
+            except OSError:
+                have = ""
+        if have == want:
+            return None, ""
+
+        d = os.path.dirname(JOURNALD_TUNING_DST)
+        os.makedirs(d, exist_ok=True)
+        tmp = JOURNALD_TUNING_DST + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(want)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, JOURNALD_TUNING_DST)
+        rc, _o, err = _run(["systemctl", "restart", "systemd-journald"],
+                           timeout=25)
+        if rc != 0:
+            return False, f"写入 {JOURNALD_TUNING_DST} 但重启 journald 失败: {err}"
+        return True, "已写入 journald 调优（SyncIntervalSec=30s / 单文件 16M）并重启 journald"
+    except Exception as e:
+        return False, f"journald 调优异常: {e}"
+
+
+def _jheal_ran_this_boot() -> bool:
+    """本 boot 是否已跑过 journald 自愈（结果文件 ts 与开机时刻比较）。
+
+    用 /proc/uptime 反推开机时刻，避免依赖可能跳变的 RTC 时间戳。
+    读不到一律当「没跑过」——宁可多跑一次，不可漏跑。
+    """
+    try:
+        with open("/proc/uptime", "r", encoding="utf-8") as f:
+            up = float((f.read() or "0").split()[0] or 0)
+        boot_at = time.time() - up
+        with open("/opt/radxa_data/teslausb/data/journald_heal_result.json",
+                  "r", encoding="utf-8") as f:
+            rec = json.load(f)
+        return int(rec.get("ts") or 0) >= int(boot_at) - 5
+    except Exception:
+        return False
+
+
+def _ensure_journald_heal_service():
+    """启动期幂等自愈（v0.3.1.96 / 方案 J2）——安装并跑一次 journald 自愈单元。
+
+    单元与 usb-guard / kernel-log 同样是「无主资产」：MANAGED_FILES 只负责上传，
+    enable/daemon-reload 必须靠本钩子（M45/M75）。oneshot 的 ExecStart 本身幂等，
+    所以每次启动都 start 一次即可（本次升级后当前 boot 已过 multi-user.target，
+    不补这一次就要等下次开机才生效）。
+
+    用 `--no-block` 异步拉起：脚本里 verify 扫 600MB 归档可能几十秒，
+    不能阻塞启动期自愈线程。
+
+    返回 (ok, msg)：True 已处理 / None 无需处理 / False 失败（警告不阻断）。
+    """
+    src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "services",
+                       JHEAL_SVC)
+    if not os.path.isfile(src):
+        return False, f"单元源文件缺失: {src}"
+    try:
+        with open(src, "r", encoding="utf-8") as f:
+            want = f.read()
+
+        have = ""
+        if os.path.isfile(JHEAL_SVC_DST):
+            try:
+                with open(JHEAL_SVC_DST, "r", encoding="utf-8") as f:
+                    have = f.read()
+            except OSError:
+                have = ""
+
+        changed = (have != want)
+        if changed:
+            tmp = "/tmp/" + JHEAL_SVC
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(want)
+            os.chmod(tmp, 0o644)
+            rc, _o, err = _run(["cp", "-f", tmp, JHEAL_SVC_DST], timeout=30)
+            if rc != 0:
+                return False, f"安装 {JHEAL_SVC} 失败: {err}"
+            _run(["systemctl", "daemon-reload"], timeout=30)
+
+        rc, out, _e = _run(["systemctl", "is-enabled", JHEAL_SVC], timeout=15)
+        enabled = (out or "").strip().startswith("enabled")
+        if not enabled:
+            _run(["systemctl", "enable", JHEAL_SVC], timeout=30)
+
+        # 本 boot 已成功跑过就不再重复（verify 扫归档很重，没必要每次自愈都跑）
+        if not changed and _jheal_ran_this_boot():
+            return None, ""
+
+        # 注意：oneshot 用 `start` 而不是 `restart` —— restart 在「从未运行过」
+        # 时行为等价，但 active(inactive) 判定在 oneshot 上不可靠，start 更简单。
+        rc, _o, err = _run(["systemctl", "start", "--no-block", JHEAL_SVC],
+                           timeout=20)
+        if rc != 0:
+            return False, f"拉起 {JHEAL_SVC} 失败: {err}"
+
+        if changed or not enabled:
+            return True, f"{JHEAL_SVC} 已安装并提交执行（changed={changed} enabled={enabled}）"
+        return True, f"{JHEAL_SVC} 已提交执行"
+    except Exception as e:
+        return False, f"确保 {JHEAL_SVC} 异常: {e}"
+
+
 def startup_self_heal():
     """启动期幂等自愈（v0.3.1.56 / M75）——供 app.py 开机调用，补齐钩子自举缺口。
 
@@ -1513,6 +1653,9 @@ def startup_self_heal():
     done, failed = [], []
     for fn in (_disable_legacy_gadget_service, _ensure_usb_guard_service,
                _ensure_kernel_log_service, _ensure_rtc_sync_service,
+               # v0.3.1.96：先让调优配置生效（会 restart journald，顺带重建
+               # 可能已 NULL 的 system_journal 句柄），再由 heal 服务做探针收尾
+               _ensure_journald_tuning, _ensure_journald_heal_service,
                _refresh_project_services):
         try:
             ok, msg = fn()

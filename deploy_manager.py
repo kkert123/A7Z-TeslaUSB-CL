@@ -210,6 +210,11 @@ class Config:
         # 不进白名单的话，升级后新版本目录里没有源文件，开机等待会静默失效。
         "services/wait-wlan-ip.sh",
         "services/tailscaled-wait-wlan.conf",
+        # journald 开机自愈（2026-12-04 事故后，v0.3.1.96）：verify → 隔离损坏文件 →
+        # rotate → restart → 写入探针回读。单元由 startup_self_heal 的
+        # _ensure_journald_heal_service() 装到 /etc/systemd/system 并 enable。
+        "journald_heal.py",
+        "services/teslausb-journald-heal.service",
         # requirements (2026-07-26 v0.3.0 — 升级包必须包含，否则新 venv 无依赖)
         "requirements.txt",
         # boombox + lightshow + wrap + license_plate (2026-07-26 — app_helpers.py 依赖)
