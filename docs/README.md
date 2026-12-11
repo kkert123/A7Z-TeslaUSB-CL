@@ -32,6 +32,7 @@
 - [发布新版本](how-to/发布新版本.md) —— 打升级包、推 GitHub、建 Release 的完整流程
 - [写发布说明](reference/发布说明规范.md) —— GitHub Release 的写作规范与模板
 - [排障手册](how-to/排障手册.md) —— 按症状索引：车机报错、连不上网、缩略图异常、服务起不来
+- [迁移到 R9（trixie）](how-to/迁移到R9-trixie-影响评估与修复方案-20261210.md) —— Debian 11 已 EOL：影响评估、三套方案、四阶段执行计划、**磁盘布局实测**与快照能力结论
 
 ## 参考（Reference）
 
@@ -41,7 +42,7 @@
 - [路径与配置项](reference/路径与配置项.md) —— 目录布局、配置文件、环境变量
 - [TeslaMate 接口与状态字段](reference/TeslaMate接口与状态字段.md) —— 7777 服务的认证、端点、`/states` 196 个字段（含 `locked` / `sentry_mode` / `is_user_present`）
 - [版本历史](reference/版本历史.md) —— v0.3.1.20 起的版本变更索引
-- [教训索引](reference/教训索引.md) —— M15~M76 踩坑速查，改代码前值得扫一眼
+- [教训索引](reference/教训索引.md) —— M15~M165 踩坑速查，改代码前值得扫一眼
 - [发布说明规范](reference/发布说明规范.md) —— 写作风格与检查清单
 
 ## 说明（Explanation）
@@ -53,6 +54,7 @@
 - [WiFi 与 AP 状态机](explanation/WiFi与AP状态机.md) —— 双模切换、自愈探测、退避策略
 - [USB Gadget 与车机交互](explanation/USB-Gadget与车机交互.md) —— Gadget 生命周期、udev 规则、端点故障
 - [硬件编解码现状](explanation/硬件编解码现状.md) —— A733 硬转不可用，软转参数与验证结论
+- [自检守护 · B 端 VPS 设计](explanation/自检守护-B端VPS设计.md) —— 停车后自检的僚机端（B 端）落地方案：双通道心跳、判死逻辑、部署与裸 IP 证书
 
 ## 归档
 
