@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""网络判死阶梯 + 看门狗网络判据 · 离线回归
+"""网络判死阶梯 + 看门狗网络判据 · 自检套件（可离线跑，也可直接在 A7Z 上跑）
+
+随升级包部署，排在 `hardware_watchdog.py` 旁边。它不是常驻服务，只在手动
+调用时执行：用桩（mock）把时间、nmcli/ip/ping、uptime 全部替换掉，检查
+`hardware_watchdog` 的网络判据有没有被改坏。**不碰真实状态文件、不动网络**。
 
 对应两段实证：
   · 2026-11-15：A7Z 断网 2h12m（61 次重连全无效），看门狗 717 行全是「健康检查
@@ -9,7 +13,7 @@
     而 MIFI 掉电重启需 2~5 分钟，**必然**误判 → 硬复位打断 journal 写入 →
     `.journal~` 停在 90% 损坏 → `system_journal=NULL` → 静默丢日志。
 
-v0.3.1.99 / M161 的判据（本脚本钉住）：
+v0.3.1.99 / M161 的判据（本套件钉住）：
   1. wlan0 未关联（链路断）→ 只做 `nmcli device connect`，**不参与兜底复位**
   2. 链路已连但出不去 → 10 分钟窗口才动手，先 `nmcli connection up <profile>`
   3. 处置有冷却（10 分钟）与熔断（3 次无效 → 1 小时，到期清零重新开始）
@@ -18,16 +22,29 @@ v0.3.1.99 / M161 的判据（本脚本钉住）：
   6. armed 必须每轮保持 healthy=False（否则连续计数清零、复位永不发生）
   7. armed 在重启后必须立刻失效（否则重启循环）
   8. 状态文件损坏 / uptime 回绕 → 窗口重算，绝不提前复位
+  9. 旧版 `watchdog_net_reboot_at` 迁移后必须当场落盘（M162）
 
 另外钉住 wifi_service 的自愈阶梯（5/10/15 档，每档只一次）。
 
-运行： python _test_recovery_ladder.py
-输出： <通过>/<总数> passed
+运行： python3 recovery_ladder.py          （离线 / 设备上均可）
+      python3 recovery_ladder.py --keep   （保留临时目录，便于事后看落盘文件）
+输出： <通过>/<总数> passed；有失败时退出码 1
+
+运行时的全部副作用（v0.3.1.100 审查清单，已逐项隔离）：
+  · `NET_STATE_FILE` / `NET_STATE_LEGACY_FILE` / `GUARD_STATUS_FILE` /
+    `WIFI_REBOOT_REQUEST_FILE` → 全部改指临时目录，真实 `data/` 一个字节不动
+  · `_save_status` / `_notify_wecom` → 置空 / 只记内存数组，**不会发企微**
+  · `subprocess.run` → `main()` 里全局兜底换成假函数，**不会真跑 nmcli 断网**；
+    若某个 case 漏了自行 patch，会在末尾打 WARN 指出是哪条命令
+  · 唯一真实副作用：`import wifi_service` 会在模块级挂 `/var/log/teslausb-wifi.log`
+    的 handler（root 跑会创建该文件，不可写时静默跳过）—— 这是 wifi_service
+    取证链路的设计，与本套件判据无关，不影响任何状态
 """
 
 import json
 import logging
 import os
+import shutil
 import sys
 import tempfile
 import time
@@ -41,7 +58,8 @@ sys.path.insert(0, HERE)
 import hardware_watchdog as hw      # noqa: E402
 import wifi_service as ws           # noqa: E402
 
-TMP = tempfile.mkdtemp(prefix="netfix-")      # 落系统临时目录，别污染仓库根
+TMP = tempfile.mkdtemp(prefix="a7z-recovery-")   # 落系统临时目录，别污染仓库根
+KEEP_TMP = "--keep" in sys.argv                  # 排障时保留落盘文件
 RESULTS = []
 
 
@@ -121,6 +139,94 @@ class _FakeRun:
 
 def _nmcli_calls(fake):
     return [" ".join(c) for c in fake.calls if c and c[0] == "nmcli"]
+
+
+# ── 0：旧状态迁移必须当场落盘（M162，真机复现的缺陷）──────────
+
+@case
+def t_legacy_migration_persists_immediately():
+    """迁移值必须当场落盘。
+
+    真机事故：`_net_state()` 一轮内被调用两次（`_verify_fallback_reboot` 与
+    `_net_watch` 各一次）。第一轮迁移只改内存就删掉旧文件，第二次重新读出的
+    全 0 覆盖了它 —— 日志写着「已迁移 2026-12-09」，文件里却是
+    `last_fallback_at: 0`，24h 限流信息永久丢失。
+    """
+    _fresh_state()                            # 新文件不存在
+    with open(hw.NET_STATE_LEGACY_FILE, "w", encoding="utf-8") as f:
+        json.dump({"at": 1796000000.0}, f)
+    wd = _mk_wd()
+    st = wd._net_state()
+    assert st["last_fallback_at"] == 1796000000.0, st["last_fallback_at"]
+    assert os.path.exists(hw.NET_STATE_FILE), "迁移后必须立刻写新文件"
+    with open(hw.NET_STATE_FILE, encoding="utf-8") as f:
+        on_disk = json.load(f)
+    assert on_disk["last_fallback_at"] == 1796000000.0, on_disk
+    # 旧文件刻意保留：新文件损坏/被删时能从它恢复 **`last_fallback_at` 一个字段**
+    # （`_net_state()` 只读 legacy 的 `at`，`invalid` / `untrusted_fallbacks` 等
+    # 计数一律不迁移、仍是 0）。
+    # ⚠️ 它不是安全兜底：legacy 时间戳必然很旧，`_fallback_gap_blocked()` 判据是
+    # `last_fallback_at + 24h > now` 才拦 → 远古值算出来是负数、直接放行，
+    # 也就是「新文件损坏 + legacy 复活」会让 24h 限流被绕过一次（已知取舍）。
+    assert os.path.exists(hw.NET_STATE_LEGACY_FILE), "旧文件不该被删"
+
+
+@case
+def t_legacy_migration_idempotent_across_two_reads():
+    """同一轮内两次读到的迁移值必须一致（第二次不能被重新读出的 0 覆盖）。"""
+    _fresh_state()
+    with open(hw.NET_STATE_LEGACY_FILE, "w", encoding="utf-8") as f:
+        f.write("1796000000.5")               # 裸浮点格式也要支持
+    wd = _mk_wd()
+    a = wd._net_state()
+    b = wd._net_state()
+    assert a["last_fallback_at"] == b["last_fallback_at"] == 1796000000.5, (a, b)
+    # v0.3.1.100：只比返回值不够 —— 「不落盘但留 legacy」的实现两次读都会从
+    # legacy 拿到同值、能混过上面那条。必须回读磁盘确认迁移值真的写下去了。
+    assert os.path.exists(hw.NET_STATE_FILE), "迁移后必须有新文件"
+    with open(hw.NET_STATE_FILE, encoding="utf-8") as f:
+        on_disk = json.load(f)
+    assert on_disk.get("last_fallback_at") == 1796000000.5, (
+        "两次读到的值一致但磁盘上没有 → 下次进程重启就丢了", on_disk)
+
+
+@case
+def t_migrated_value_survives_legacy_removal():
+    """旧文件消失后迁移值仍必须可读 —— 真机事故的准确复现。
+
+    旧实现：迁移后 `unlink` 旧文件、又没落盘 → 第二次读（legacy 已没了）
+    返回全 0，把迁移值覆盖掉。本测试把这个中间态显式做出来。
+    """
+    _fresh_state()
+    with open(hw.NET_STATE_LEGACY_FILE, "w", encoding="utf-8") as f:
+        json.dump({"at": 1796000000.0}, f)
+    wd = _mk_wd()
+    first = wd._net_state()
+    # 实现**不应**自行删除 legacy（M162-① 的修复点之一）。先断言它还在，
+    # 再手动删掉来模拟「旧实现迁移后删文件」的中间态。
+    # 不能写成 `if exists: remove` —— 那样「落盘 + 删 legacy」的坏实现会直接
+    # 跳过这一步、第二次读从新文件拿到值，本 case 变绿（审查已实测到 34/35）。
+    assert os.path.exists(hw.NET_STATE_LEGACY_FILE), (
+        "实现自行删除了旧文件 → 退回了 M162 修复前的行为")
+    os.remove(hw.NET_STATE_LEGACY_FILE)       # 模拟旧实现迁移后删文件
+    second = wd._net_state()
+    assert first["last_fallback_at"] == 1796000000.0, first
+    assert second["last_fallback_at"] == 1796000000.0, (
+        "旧文件删除后迁移值丢了 → 24h 限流失效（真机事故复现）", second)
+
+
+@case
+def t_legacy_migration_readonly_in_dry_run():
+    """--check 只读：迁移日志可以打，但绝不能写文件、不能删旧文件。"""
+    _fresh_state()
+    with open(hw.NET_STATE_LEGACY_FILE, "w", encoding="utf-8") as f:
+        json.dump({"at": 1796000000.0}, f)
+    wd = _mk_wd()
+    wd.dry_run = True
+    st = wd._net_state()
+    assert st["last_fallback_at"] == 1796000000.0, st
+    assert not os.path.exists(hw.NET_STATE_FILE), "--check 不得创建状态文件"
+    assert os.path.exists(hw.NET_STATE_LEGACY_FILE), "--check 不得删旧文件"
 
 
 # ── 1~2：窗口与链路前置 ──────────────────────────────────────
@@ -679,18 +785,42 @@ def main():
     passed = 0
     total = len(RESULTS)
     print("TMP=%s" % TMP)
-    for fn in RESULTS:
-        name = fn.__name__
-        try:
-            fn()
-            passed += 1
-            print("  PASS  %s" % name)
-        except AssertionError as exc:
-            print("  FAIL  %s  -> %s" % (name, exc))
-        except Exception:
-            print("  ERROR %s" % name)
-            traceback.print_exc()
+
+    # 全局兜底（M162）：本套件随发布包上设备，运维会直接
+    # `python3 recovery_ladder.py` 跑。只要有一个 case 忘了 patch
+    # `subprocess.run`，设备上就会**真跑 nmcli connection down/up**（当场断网）。
+    # 这种「靠每个 case 都记得 patch」的约定不能作为安全边界 —— 这里默认把
+    # 外部命令换成假的，各 case 内部的 mock.patch 会覆盖它（内层优先），行为不变。
+    sentinel = _FakeRun()
+    leftover = []
+    with mock.patch.object(hw.subprocess, "run", sentinel):
+        for fn in RESULTS:
+            name = fn.__name__
+            before = len(sentinel.calls)
+            try:
+                fn()
+                passed += 1
+                print("  PASS  %s" % name)
+            except AssertionError as exc:
+                print("  FAIL  %s  -> %s" % (name, exc))
+            except Exception:
+                print("  ERROR %s" % name)
+                traceback.print_exc()
+            if len(sentinel.calls) > before:
+                # 走到这里 = 该 case 有命令落到了全局兜底（即没自己 patch）
+                leftover.append((name, sentinel.calls[before:]))
+
+    if leftover:
+        print("\n  WARN 以下 case 有外部命令落到全局兜底（未自行 patch，"
+              "设备上跑务必确认目标命令安全）：")
+        for name, calls in leftover:
+            print("    %-46s %d 条  %s" % (name, len(calls),
+                                          calls[0] if calls else ""))
     print("\n%d/%d passed" % (passed, total))
+    if KEEP_TMP:
+        print("临时目录已保留：%s" % TMP)
+    else:
+        shutil.rmtree(TMP, ignore_errors=True)
     return 0 if passed == total else 1
 
 

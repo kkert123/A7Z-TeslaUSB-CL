@@ -26,7 +26,11 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from config_manager import ConfigManager, get_config_manager
-from location_detector import LocationInfo, LocationState, get_location_detector
+# v0.3.1.100 / M162：`from location_detector import LocationInfo, LocationState,
+# get_location_detector` 已删除 —— 这三个名字在本文件中**零使用**（grep 只有
+# 这一行），却让 upload_scheduler 成为 location_detector 的硬依赖：后者一挂，
+# sentry_watchdog 里 `from upload_scheduler import UploadScheduler` 就连坐失败，
+# 位置判定明明可用、NAS 回退上传却静默变成 None。删掉即可断掉这条链。
 
 logger = logging.getLogger(__name__)
 

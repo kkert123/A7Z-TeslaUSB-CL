@@ -39,10 +39,8 @@ try:
 except ImportError:
     init_location_detector = None
 
-try:
-    from wifi_switcher import WifiSwitcher
-except ImportError:
-    WifiSwitcher = None
+# `wifi_switcher` 引用已删除（M162）：该模块从未存在于本仓库，WiFi 切换实际由
+# `wifi_service.py` + `wifi_smart_switch.sh` 承担。
 
 # 配置日志
 # Configure logging (FileHandler wrapped in try/except for permissions)
@@ -120,7 +118,6 @@ class SentryService:
         self.sentry_notifier: Optional[WeixinNotifier] = None  # 哨兵事件专用机器人
         self.preview_generator: Optional[VideoPreviewGenerator] = None
         self.location_detector = None
-        self.wifi_switcher = None
         self.upload_scheduler = None
         self.sei_client = None
         
@@ -214,14 +211,10 @@ class SentryService:
             logger.error(f"位置检测初始化失败: {e}")
         
         # 4. WiFi 切换
-        try:
-            if WifiSwitcher is not None:
-                self.wifi_switcher = WifiSwitcher()
-                logger.info('WiFi 切换组件已初始化')
-            else:
-                logger.info('WiFi 切换模块未安装，跳过初始化')
-        except Exception as e:
-            logger.error(f"WiFi 切换初始化失败: {e}")
+        # M162：`wifi_switcher` 模块从未存在，这段初始化从未真正执行过
+        # （每次都走 else 分支打「模块未安装」）。WiFi 切换由 wifi_service.py
+        # + wifi_smart_switch.sh 承担，sentry 侧不再持有该组件。
+        logger.info('WiFi 切换由 wifi_service 承担，sentry 侧无需初始化')
         
         # 5. 哨兵监控
         watchdog_config = {
@@ -257,7 +250,6 @@ class SentryService:
         self.watchdog = init_watchdog(
             config=watchdog_config,
             location_detector=self.location_detector,
-            wifi_switcher=self.wifi_switcher,
             upload_scheduler=self.upload_scheduler,
             sei_client=self.sei_client
         )

@@ -165,6 +165,10 @@ HEALTHY_LOG_EVERY = 12
 class HardwareWatchdog:
     """硬件看门狗监控器"""
 
+    # v0.3.1.100：状态文件写失败的告警限流开关（同进程只报一次）。
+    # 类属性而非实例属性 —— 一处失败 = 整个目录不可写，所有实例共享事实。
+    _netstate_write_warned = False
+
     def __init__(self):
         self.watchdog_dev = "/dev/watchdog"
         self.watchdog_fd = None   # 保持打开的看门狗文件描述符
@@ -1061,13 +1065,26 @@ class HardwareWatchdog:
                 logger.info("已迁移旧网络复位记录：上次网络复位 %s",
                             time.strftime("%Y-%m-%d %H:%M:%S",
                                           time.localtime(at)))
-                # 迁移后删掉旧文件：留着它会在新文件损坏时「复活」远古时间戳。
-                # dry_run 不删 —— 它不会写新文件，删了等于丢信息。
+                # v0.3.1.99 补修（M162，真机复现）：本函数一轮内会被调用两次
+                # （_verify_fallback_reboot 一次、_net_watch 一次）。只改内存的话，
+                # 第一次的迁移值会被第二次重新读出的全 0 覆盖 —— 真机实测结果是
+                # 「日志说已迁移、文件里 last_fallback_at=0」，而旧文件当时已被删，
+                # 24h 限流信息永久丢失。所以必须在读到的同一刻落盘。
+                #
+                # 旧文件**刻意不删**：新文件一旦存在，本函数会提前 return、永不读
+                # 它。留着它的唯一用处是：新文件损坏/被删时，还能从旧记录里把
+                # **`last_fallback_at` 这一个字段**恢复出来 —— 本函数只读 legacy
+                # 的 `at`，其余字段（`invalid` / `untrusted_fallbacks` 等）一律不
+                # 迁移、仍是 0（v0.3.1.100 审查实测纠正，此前误写成「计数也能恢复」）。
+                #
+                # ⚠️ 但它**不是安全兜底**（v0.3.1.100 审查纠正）：legacy 里的时间戳
+                # 必然很旧，而 `_fallback_gap_blocked()` 的判据是
+                # `last_fallback_at + 24h > now` 才拦 —— 远古值算出来是负数，直接
+                # 放行。所以「新文件损坏 + legacy 复活」会让 24h 限流被绕过一次。
+                # 真要保守得给迁移值打「不可信」标记走次数上限，本版未做，属已知取舍。
+                # （M159：修复动作不能自己违反它要修的约束。）
                 if not self.dry_run:
-                    try:
-                        os.unlink(NET_STATE_LEGACY_FILE)
-                    except OSError:
-                        pass
+                    self._save_net_state(st)
         except (OSError, ValueError, TypeError, AttributeError):
             pass
         return st
@@ -1090,6 +1107,10 @@ class HardwareWatchdog:
                     # 那时会被当成「全新一轮」→ 2 小时窗口与 24h 间隔一起丢失
                     os.fsync(f.fileno())
                 os.replace(tmp, NET_STATE_FILE)
+                # v0.3.1.100 审查：成功即复位告警开关。否则一次瞬时失败（磁盘
+                # 短暂满 / 只读重挂）会让这个**常驻数周**的进程此后不再报任何
+                # 真实写失败 —— 限流不能变成永久静音。
+                type(self)._netstate_write_warned = False
             except Exception:
                 try:
                     os.unlink(tmp)
@@ -1097,7 +1118,14 @@ class HardwareWatchdog:
                     pass
                 raise
         except OSError as e:
-            logger.warning("网络判死状态写入失败（窗口可能重算，不阻止处置）: %s", e)
+            # v0.3.1.100：`_net_state()` 迁移旧记录后会调本函数，而它一轮内被调
+            # 两次、每次 5s 一轮 —— 目录真的不可写时这条 warning 会刷到 3.4 万行/天
+            # （正是 M160 刚治好的病）。改为「连续失败只报一次」：失败本身仍然每轮
+            # 重试（磁盘恢复后能自愈），写成功一次就重新武装开关。
+            if not type(self)._netstate_write_warned:
+                type(self)._netstate_write_warned = True
+                logger.warning("网络判死状态写入失败（窗口可能重算，不阻止处置；"
+                               "写成功一次即恢复告警）: %s", e)
 
     def _vehicle_driving(self) -> Tuple[bool, str]:
         """车在行驶？返回 (是否行驶, 说明)。

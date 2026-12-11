@@ -6,6 +6,13 @@
 #   ./deploy.sh              # 交互式部署
 #   ./deploy.sh --dry-run    # 仅预览，不执行
 #   ./deploy.sh --quick       # 跳过确认
+#
+# ⚠️ 本脚本的文件清单**已落后**于正式清单 `deploy_manager.Config.MANAGED_FILES`
+#    （当前 129 条）。设备升级请走发布包流程（tarball + do_upgrade_from_tarball），
+#    见 docs/how-to/发布新版本.md。这里只保留一份粗略清单用于临时手工拷贝。
+#    v0.3.1.100 起清掉了三个已不存在的条目（player_routes.py / _player_loader.py /
+#    player.html）—— `deploy_file()` 对缺失文件只会打 SKIP 并 return 0，并不会
+#    报错；清掉只是不让清单继续腐烂、也不再每次刷三行 SKIP。
 # ============================================================
 
 set -euo pipefail
@@ -62,23 +69,22 @@ DEPLOY_FILES=(
     "auto_cleanup.py"
     "location_detector.py"
     "hardware_watchdog.py"
+    "recovery_ladder.py"
     "fsck_check.py"
     "upload_scheduler.py"
     "preview_generator.py"
     "weixin_notifier.py"
-    "player_routes.py"
     "disk_image_manager.py"
     "sei_service.py"
     "teslausb-gadgetd.py"
     "dashcam_pb2.py"
     "add_to_app.py"
-    "_player_loader.py"
 )
 
 DEPLOY_TEMPLATES=(
     "analytics.html" "base.html" "boombox.html" "dashboard.html"
     "lightshow.html" "lockchime.html" "login.html" "logs.html"
-    "media.html" "player.html" "sentry.html" "system.html"
+    "media.html" "sentry.html" "system.html"
     "upload_progress.html" "videos.html" "wifi.html" "wraps.html"
 )
 

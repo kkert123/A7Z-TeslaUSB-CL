@@ -28,18 +28,35 @@ from enum import Enum
 import threading
 import queue
 
-# 导入项目模块
+# 导入项目模块 —— 每个模块**独立** try/except（M162）。
+# 历史缺陷：这里原本是一个 try 管四个 import，而 `wifi_switcher` 模块在仓库里
+# 根本不存在 → ImportError 把**已成功导入**的 LocationDetector / UploadScheduler
+# 一起打成 None（位置检测、NAS 回退上传静默失效，只留一条 warning）；且 except
+# 分支写的是 `WiFiSwitcher`（大写 W），真正的 `WifiSwitcher` 从未被绑定。
+# 现在：谁失败只影响谁，各自留一条指向明确的 warning。
 try:
     from config import SENTRY_CLIPS_PATH
-    from location_detector import LocationDetector, get_location_detector, LocationState
-    from wifi_switcher import WifiSwitcher
+except ImportError as e:
+    logging.warning("无法导入 config.SENTRY_CLIPS_PATH: %s（用硬编码兜底）", e)
+    SENTRY_CLIPS_PATH = "/mnt/teslacam/TeslaCam/SentryClips"
+
+try:
+    from location_detector import (LocationDetector, get_location_detector,
+                                   LocationState)
+except ImportError as e:
+    logging.warning("无法导入 location_detector: %s（位置判定不可用）", e)
+    LocationDetector = None
+    get_location_detector = None
+    LocationState = None
+
+try:
     from upload_scheduler import UploadScheduler
 except ImportError as e:
-    logging.warning(f"无法导入项目模块: {e}")
-    LocationDetector = None
-    WiFiSwitcher = None
+    logging.warning("无法导入 upload_scheduler: %s（NAS 回退上传不可用）", e)
     UploadScheduler = None
-    SENTRY_CLIPS_PATH = "/mnt/teslacam/TeslaCam/SentryClips"  # fallback
+
+# `wifi_switcher` 引用已删除（M162）：该模块从未存在于本仓库，WiFi 切换实际由
+# `wifi_service.py` + `wifi_smart_switch.sh` 承担。留着它只会让上面那个 try 连坐。
 
 
 # 配置日志
@@ -186,10 +203,9 @@ class SentryWatchdog:
         self.on_upload_failed: Optional[Callable[[SentryEvent, str], None]] = None
         self.on_confirm_request: Optional[Callable[[SentryEvent, str], None]] = None
         
-        # 模块引用
-        self.location_detector: Optional[LocationDetector] = None
-        self.wifi_switcher: Optional[WiFiSwitcher] = None
-        self.upload_scheduler: Optional[UploadScheduler] = None
+        # 模块引用（由 set_modules 注入；导入失败的模块为 None）
+        self.location_detector = None
+        self.upload_scheduler = None
         self.sei_client = None  # SEI 遥测决策客户端
         
         # 运行状态
@@ -209,11 +225,10 @@ class SentryWatchdog:
         
         logger.info("哨兵监控守护进程初始化完成")
     
-    def set_modules(self, location_detector=None, wifi_switcher=None, 
-                    upload_scheduler=None, sei_client=None):
-        """设置功能模块"""
+    def set_modules(self, location_detector=None, upload_scheduler=None,
+                    sei_client=None):
+        """设置功能模块（wifi_switcher 已移除，M162）"""
         self.location_detector = location_detector
-        self.wifi_switcher = wifi_switcher
         self.upload_scheduler = upload_scheduler
         self.sei_client = sei_client
         logger.info("功能模块已设置")
@@ -909,24 +924,26 @@ def get_watchdog(config: Optional[Dict] = None) -> SentryWatchdog:
     return _watchdog
 
 
-def init_watchdog(config: Dict, location_detector=None, wifi_switcher=None, 
+def init_watchdog(config: Dict, location_detector=None,
                   upload_scheduler=None, sei_client=None) -> SentryWatchdog:
     """
     初始化哨兵监控
-    
+
     Args:
         config: 配置字典
         location_detector: 位置检测器
-        wifi_switcher: WiFi 切换器
         upload_scheduler: 上传调度器
         sei_client: SEI 遥测决策客户端
-        
+
     Returns:
         SentryWatchdog 实例
+
+    注意：v0.3.1.100 起移除 `wifi_switcher` 参数（该模块从未存在，M162）。
+    调用方若仍按旧签名用关键字传参，需一并去掉。
     """
     global _watchdog
     _watchdog = SentryWatchdog(config)
-    _watchdog.set_modules(location_detector, wifi_switcher, upload_scheduler, sei_client)
+    _watchdog.set_modules(location_detector, upload_scheduler, sei_client)
     return _watchdog
 
 

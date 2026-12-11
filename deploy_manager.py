@@ -133,6 +133,9 @@ class Config:
         "media_service.py",
         "video_preview.py",
         "hardware_watchdog.py",
+        # 网络判死阶梯自检（v0.3.1.100 / M162）：随包部署，设备上手动
+        # `python3 recovery_ladder.py` 即可回归判据；非常驻、不碰真实状态文件
+        "recovery_ladder.py",
         "system_monitor.py",
         "boot_notify.py",
         "disk_image_manager.py",
