@@ -63,36 +63,43 @@ LOG_FILE = "/var/log/teslausb-watchdog.log"
 REBOOT_REQUEST_FILE = "/opt/radxa_data/teslausb/data/usb_guard_reboot_request.json"
 REBOOT_REQUEST_TTL = 600  # 秒
 
-# ── 网络致命判据（v0.3.1.91，2026-11-15 实证）─────────────────────
-# 那天 A7Z 断网 2h12m（61 次重连全无效），看门狗 717 行日志全是「健康检查通过」：
-# 网络不可达只进 issues、不改 healthy，`max_failures` 永远凑不齐，于是没有任何兜底，
-# 最后靠整车下电（A7Z 断电）才恢复。
-# 现在改为：连续 NET_FATAL_STREAK 次不可达（interval 5s × 30 = 150s）且护栏通过 → 致命。
+# ── 网络判死（v0.3.1.91 引入 → v0.3.1.99 重构 / M161）─────────────────
+# 2026-11-15 实证：A7Z 断网 2h12m（61 次重连全无效），看门狗 717 行日志全是
+# 「健康检查通过」——网络不可达只进 issues、不改 healthy，于是没有任何兜底。
+# v0.3.1.91 的修法是「连续 NET_FATAL_STREAK 次不可达（5s × 30 = 150s）→ 整机复位」，
+# 但它本身有三个已确证的缺陷（12-04 复盘）：
+#   1) 窗口太短：MIFI 掉电重启要 2~5 分钟，150s 窗口**必然**落进误判区
+#   2) 判据缺前置：check_network_connectivity() 只 ping，不看 wlan0 有没有关联。
+#      链路断 = 上游没网，重启 A7Z 不解决任何问题
+#   3) 处置只有整机复位：而硬复位会打断 journal 写入 → `.journal~` 停在 90% 处损坏
+#      → `system_journal=NULL` → 静默丢 `_UID=0` 日志（12-04 事故的上游原因）
 #
-# 护栏（缺一不可，否则「车开出地库没网」会被误重启）：
-#   · A 端 guard 快照新鲜（age_s 与文件 mtime 双校验），且 vehicle 不是 driving / speed<=3
-#   · 距上次「网络重启」超过当前冷却窗口（见下）
-#
-# ── 重启冷却（v0.3.1.91，按「重启是否有效」分级）────────────────────
-# 为什么不能用一个固定 30 分钟：quick-check 是 2min/轮、阶梯攒到第 15 档要 15 轮 = 30 分钟，
-# 而重启后 /var/run（tmpfs）被清空、计数归零 —— 又要 30 分钟才够再次触发。
-# 固定 30 分钟冷却刚好与「设备自己攒到该重启」等长，**等于没限流**：
-# MIFI 真没网时会表现为「每 30 分钟重启一次」，一天 48 次。
-#
-# 改为按「上次重启有没有救活」分级（判据是 A7Z 自己能不能上网，不需要外部参与）：
-#   有效（重启后网络恢复）   → 30min 防抖，只防判定抖动连着重启
-#   1 次无效（10min 仍无网） → 60min
-#   2 次无效                → 120min
-#   3 次无效                → 24h 熔断（基本可断定热点/运营商侧没网，重启 A7Z 无意义，只告警）
-# 网络一恢复就把 ineffective 清零（有效重启不该累积惩罚），但保留 at 做 30min 防抖。
-NET_FATAL_STREAK = 30
-NET_REBOOT_MIN_GAP = 1800          # 30min：有效重启后的防抖窗口
-NET_REBOOT_MAX_GAP = 14400         # 4h：指数退避上限
-NET_REBOOT_HARD_GAP = 86400        # 24h：连续无效达上限后的熔断
-NET_REBOOT_MAX_INVALID = 3         # 连续无效次数上限
-NET_REBOOT_VERIFY_S = 600          # 重启后多久仍无网，算「这次重启无效」
-NET_REBOOT_STAMP_FILE = "/opt/radxa_data/teslausb/data/watchdog_net_reboot_at"
+# v0.3.1.99 改为「链路前置 + 时间窗 + 重连阶梯 + 2 小时兜底」：
+#   · 前置：只有 wlan0 已关联（NM GENERAL.STATE=100）且有 IPv4 才累加「出不去」窗口
+#   · 窗口：NET_FATAL_WINDOW_S=600（10 分钟），用 /proc/uptime 计时 —— 本机无 RTC，
+#     墙钟会跳；uptime 单调。起点落 NET_STATE_FILE，watchdog 重启不丢
+#   · 处置：`nmcli connection up <profile>`（链路未关联时 `nmcli device connect`），
+#     冷却 10 分钟；连续 3 次无效 → 熔断 1 小时
+#   · 兜底：首轮处置起满 2 小时仍无网 → 允许整机复位**一次**，24h 内最多一次
+#     （把硬复位从「150 秒必然发生」降级为「2 小时后最多一次」）
+NET_FATAL_WINDOW_S = 600          # 10 分钟：链路已连但出不去，才可能算本机侧故障
+NET_LINK_DOWN_WINDOW_S = 600      # 10 分钟：链路未关联也要持续这么久才动手重连
+NET_REMEDY_COOLDOWN = 600         # 两次处置动作的最小间隔
+NET_REMEDY_MAX_INVALID = 3        # 连续无效处置次数上限
+NET_REMEDY_BREAKER_S = 3600       # 熔断窗口（到点后计数清零、重新开始）
+NET_FALLBACK_REBOOT_S = 7200      # 2 小时：首轮处置起满这么久仍无网 → 允许兜底复位
+NET_FALLBACK_REBOOT_GAP = 86400   # 24 小时：两次兜底复位的最小间隔
+NET_FALLBACK_VERIFY_S = 600       # 兜底复位后开机满这么久仍无网 → 判这次复位无效
+# 本机没有 RTC：断网期间写的 last_fallback_at 是假时间（2026-04-13），用它算
+# 「24h 间隔」恒为满足 → 限制失效。墙钟未校正时改用次数上限兜住。
+NET_UNTRUSTED_FALLBACK_MAX = 2
+NET_STATE_FILE = "/opt/radxa_data/teslausb/data/watchdog_net_state.json"
+# v0.3.1.91~.98 的旧记录文件：只在新建状态文件不存在时迁移一次，
+# 迁移 `at`（上次因网络复位时刻）到 `last_fallback_at`，避免升级瞬间就复位
+NET_STATE_LEGACY_FILE = "/opt/radxa_data/teslausb/data/watchdog_net_reboot_at"
 GUARD_STATUS_FILE = "/opt/radxa_data/teslausb/data/guard_status.json"
+WLAN_IFACE = "wlan0"
+
 
 # ── Tailscale TUN 自愈（2026-12-01，同一缺陷两次复发后新增）──────────
 # 现象：tailscale0 丢失 100.x 地址与 100.64.0.0/10 路由 → 所有 100.x 的 TCP
@@ -163,10 +170,13 @@ class HardwareWatchdog:
         self.watchdog_fd = None   # 保持打开的看门狗文件描述符
         # v0.3.1.66 / M107：已决定重启 → 信号处理器不得 magic close（要保持武装）
         self._want_reboot = False
-        # v0.3.1.91：网络连续不可达计数（ping 通一次即归零）
-        self._net_fail_streak = 0
-        # v0.3.1.91：本次启动是否已判定过「上次网络重启是否有效」（每次启动只判一次）
-        self._reboot_verified = False
+        # v0.3.1.99 / M161：本次启动是否已判定过「上次兜底复位是否有效」。
+        # 每次启动只判一次，判据是「开机满 NET_FALLBACK_VERIFY_S 时有没有网」。
+        self._fallback_verified = False
+        # v0.3.1.99：`--check` 单次诊断模式。**必须只读** —— 否则运维排障时会
+        # 顺手改写网络状态、甚至把设备 arm 成待复位（交叉审查实测复现）。
+        self.dry_run = False
+
         # 2026-12-01：Tailscale TUN 数据面自愈计数与上次自愈时间
         self._ts_bad_streak = 0
         self._ts_last_heal = 0.0
@@ -357,6 +367,9 @@ class HardwareWatchdog:
             status = result.stdout.strip()
 
             # 获取更多详情
+            # N4：两条 systemctl 各最坏 RESPONSE_TIMEOUT(8s)，中间不喂狗就是 16s，
+            # 正好顶满硬件超时、零余量（交叉审查实测 16.0s）
+            self._pet_if_active()
             result = subprocess.run(
                 ["systemctl", "show", service_name, "--property=ActiveState,SubState,MainPID"],
                 capture_output=True,
@@ -381,9 +394,14 @@ class HardwareWatchdog:
             return {"active": False, "status": "error", "error": str(e), "details": {}}
 
     def check_network_connectivity(self) -> bool:
-        """检查网络连通性"""
+        """检查网络连通性。
+
+        每个目标之间补喂一次狗：3 个目标各 2s 超时，最坏 9s，加上前后各段
+        子检查很容易越过 16s 硬件窗口（N4）。
+        """
         test_hosts = ["8.8.8.8", "1.1.1.1", "baidu.com"]
         for host in test_hosts:
+            self._pet_if_active()
             try:
                 result = subprocess.run(
                     ["ping", "-c", "1", "-W", "2", host],
@@ -431,16 +449,20 @@ class HardwareWatchdog:
             if r.returncode != 0:
                 return True, "tailscaled 未运行，跳过"
 
+            # N4：下面 5 次调用各有 5s 超时，最坏 25s，必须逐次补喂
+            self._pet_if_active()
             r = subprocess.run(["ip", "-4", "route", "show", "default"],
                                capture_output=True, text=True, timeout=5)
             if "default" not in r.stdout:
                 return True, "无默认路由（设备未联网），跳过"
 
+            self._pet_if_active()
             r = subprocess.run(["ip", "link", "show", "tailscale0"],
                                capture_output=True, text=True, timeout=5)
             if r.returncode != 0:
                 return True, "tailscale0 接口不存在（未启用），跳过"
 
+            self._pet_if_active()
             r = subprocess.run(["ip", "-4", "addr", "show", "tailscale0"],
                                capture_output=True, text=True, timeout=5)
             if "inet 100." not in r.stdout:
@@ -450,6 +472,7 @@ class HardwareWatchdog:
             # 注意：不能匹配 "100.64.0.0/10" —— 实测这台设备 table 52 里是逐 peer 的
             # /32 路由（12.127.12.0/24、100.75.189.120 dev tailscale0 ...），
             # 没有聚合条目；故障时整张表是**空**的。所以判据是「有没有 tailscale0 路由」。
+            self._pet_if_active()
             r = subprocess.run(["ip", "-4", "route", "show", "table", "52"],
                                capture_output=True, text=True, timeout=5)
             if "dev tailscale0" not in r.stdout:
@@ -462,6 +485,22 @@ class HardwareWatchdog:
         """补喂一次硬件看门狗（硬件超时 16s，健康检查/自愈都可能超过它）。"""
         if self.watchdog_fd is not None:
             self.pet_watchdog()
+
+    def _pre_reboot_flush(self) -> None:
+        """复位前尽量把页缓存与 journal 落盘。
+
+        硬复位会打断 journal 写入 → `.journal~` 停在 90% 处损坏 → 下次 rotate 后
+        `system_journal=NULL` → 静默丢 `_UID=0` 日志（12-04 事故的整条链）。
+        `sync` + `journalctl --sync` 不等于「安全关机」，但能把损坏概率压下来，
+        且不像 stop journald 那样把复位前的最后取证也一起清掉。
+        """
+        for cmd in (["sync"], ["journalctl", "--sync"]):
+            self._pet_if_active()
+            try:
+                subprocess.run(cmd, capture_output=True, timeout=8)
+            except Exception as e:
+                logger.warning("复位前落盘 %s 失败（不影响复位）: %s", cmd[0], e)
+        self._pet_if_active()
 
     def heal_tailscale_if_needed(self) -> None:
         """TUN 数据面自愈：连续命中 → restart tailscaled，带冷却。
@@ -503,8 +542,10 @@ class HardwareWatchdog:
         logger.warning("重启 tailscaled 以重建 tailscale0 地址与路由")
         self._pet_if_active()
         try:
+            # timeout 必须 ≤ 8s（硬件超时 16s，前后各喂一次狗，30s 会撑爆窗口）。
+            # 命令本身带 `--no-block`，systemctl 立即返回，8s 只是保险。
             r = subprocess.run(["systemctl", "--no-block", "restart", "tailscaled"],
-                               capture_output=True, text=True, timeout=30, check=False)
+                               capture_output=True, text=True, timeout=8, check=False)
             if r.returncode == 0:
                 logger.info("已提交 tailscaled 重启（--no-block，异步生效）")
             else:
@@ -911,102 +952,144 @@ class HardwareWatchdog:
             except Exception as e:
                 logger.error("daemon-reload 失败: %s", e)
 
-    def _net_fatal_allowed(self) -> Tuple[bool, str]:
-        """网络判死的护栏。返回 (是否允许, 否决原因)。
+    # ── 网络判死（v0.3.1.99 / M161 重构；设计动机见常量区注释）──────────
+    def wlan_link_info(self) -> Tuple[bool, str, str]:
+        """wlan0 链路是否可用。返回 (可用, 当前 profile 名, 不可用原因)。
 
-        这个判据最终会触发**整机复位**：误判的代价是打断一次录制，漏判的代价是
-        「断网两小时没人管」（2026-11-15 实际发生）。所以证据缺一不可：
-          1. A 端 guard 快照新鲜（age_s<=600 且文件 mtime <=600），否则本地守护也停了
-          2. 车辆不在行驶（state=driving 或 speed>3）—— 车在开时脱离热点是常态
-          3. 距上次「网络重启」超过当前冷却窗口（按无效次数指数退避，见常量区注释）
-        """
-        rec = self._net_reboot_record()
-        last = float(rec.get("at") or 0)
-        if last > 0:
-            gap = self._net_reboot_gap(rec)
-            left = gap - (time.time() - last)
-            if left > 0:
-                ineff = int(rec.get("ineffective") or 0)
-                if ineff >= NET_REBOOT_MAX_INVALID:
-                    return False, ("熔断中（剩余 %d 分钟，已连续 %d 次重启无效，"
-                                   "疑似热点/运营商侧无网）"
-                                   % (int(left / 60), ineff))
-                return False, ("冷却中（剩余 %d 分钟，累计无效重启 %d 次）"
-                               % (int(left / 60), ineff))
+        `nmcli -t -f GENERAL.STATE,GENERAL.CONNECTION device show wlan0` 输出形如
+        `GENERAL.STATE:100 (connected)` 与 `GENERAL.CONNECTION:HomeWiFi`。
+        只有 100（connected）**且拿到 IPv4** 才算链路可用。
 
-        try:
-            with open(GUARD_STATUS_FILE, "r", encoding="utf-8") as f:
-                snap = json.load(f)
-        except (OSError, ValueError) as e:
-            return False, "guard 快照不可读: %s" % e
-
-        # 注意：`age_s` 是**文件内**字段，文件本身可能是几小时前写的（guard 线程死了）。
-        # 只看 age_s 会把「一小时前的 age_s=60」当成新鲜证据，必须并列校验 mtime。
-        try:
-            if time.time() - os.path.getmtime(GUARD_STATUS_FILE) > 600:
-                return False, "guard 快照文件本身过期（mtime）"
-        except OSError as e:
-            return False, "guard 快照 mtime 读取失败: %s" % e
-
-        v = snap.get("vehicle") if isinstance(snap.get("vehicle"), dict) else {}
-        age = v.get("age_s")
-        if not isinstance(age, (int, float)) or age > 600:
-            return False, "guard 车态过期（age_s=%s）" % age
-        if str(v.get("state") or "").strip().lower() == "driving":
-            return False, "车在行驶（state=driving）"
-        sp = v.get("speed")
-        if isinstance(sp, (int, float)) and sp > 3:
-            return False, "车在行驶（speed=%s）" % sp
-        return True, ""
-
-    # ── 网络重启记录（v0.3.1.91）─────────────────────────────
-    def _net_reboot_record(self) -> Dict:
-        """读持久记录 `{"at": 上次网络重启时刻, "ineffective": 连续无效次数}`。
-
-        兼容 v0.3.1.91 初版：文件里只有一个裸浮点时间戳。
+        必须用 `-t -f`：默认输出带表头与对齐空白，跨 NM 版本不稳定。
+        `-t` 的分隔符是 ':'，所以按**第一个** ':' 切分（profile 名里可能有 ':'）。
         """
         try:
-            with open(NET_REBOOT_STAMP_FILE, "r", encoding="utf-8") as f:
-                raw = f.read().strip()
+            r = subprocess.run(
+                ["nmcli", "-t", "-f", "GENERAL.STATE,GENERAL.CONNECTION",
+                 "device", "show", WLAN_IFACE],
+                capture_output=True, text=True, timeout=5)
+        except Exception as e:
+            return False, "", "nmcli 调用失败: %s" % e
+        if r.returncode != 0:
+            return False, "", "nmcli 失败(rc=%d): %s" % (
+                r.returncode, (r.stderr or "").strip()[:80])
+
+        state, conn = "", ""
+        for line in (r.stdout or "").splitlines():
+            line = line.strip()
+            if line.startswith("GENERAL.STATE:"):
+                state = line.split(":", 1)[1].strip()
+            elif line.startswith("GENERAL.CONNECTION:"):
+                conn = line.split(":", 1)[1].strip()
+        code = (state.split(" ", 1)[0] or "").strip()
+        if code != "100":
+            return False, conn, "wlan0 未关联（GENERAL.STATE=%s）" % (state or "?")
+        if not conn or conn == "--":
+            return False, "", "wlan0 已关联但 profile 名为空"
+
+        # 链路层 100 不等于「拿到地址」：DHCP 卡住时 NM 也会短暂报 connected。
+        # 没有 IPv4 → 仍按「链路不可用」处理（处置走 device connect 重试 DHCP）。
+        try:
+            r2 = subprocess.run(["ip", "-4", "addr", "show", WLAN_IFACE],
+                                capture_output=True, text=True, timeout=5)
+            if "inet " not in (r2.stdout or ""):
+                return False, conn, "wlan0 已关联但无 IPv4（DHCP 未完成）"
+        except Exception as e:
+            return False, conn, "读取 wlan0 地址失败: %s" % e
+        return True, conn, ""
+
+    # 网络判死状态字段（全 0 = 一切正常）：
+    #   since_up         本轮「链路已连但出不去」起点（/proc/uptime 秒）
+    #   since_wall       同一时刻的墙钟（只供人读，不参与判定）
+    #   link_since_up    本轮「链路未关联」起点（uptime）
+    #   invalid          连续无效处置次数
+    #   last_remedy_at   上次处置的墙钟（冷却用）
+    #   last_remedy_up   上次处置时的 uptime
+    #   first_remedy_at  本轮首次处置的墙钟（只供人读）
+    #   first_remedy_up  本轮首次处置的 uptime —— **2 小时兜底用它计时**，
+    #                    墙钟会因无 RTC 冷启动 + NTP 校正整体跳变，不能参与判定
+    #   last_fallback_at 上次兜底复位的墙钟（24h 间隔，跨重启必须用墙钟）
+    #   fallback_pending 兜底复位后尚未判定有效性
+    #   fallback_armed   已决定兜底复位、等主循环走「连续不健康」通道
+    #   armed_up         置 armed 时的 uptime —— 用来识别「armed 之后真的重启过了」，
+    #                    否则重启后 armed 仍在 → 立刻又判致命 → 重启循环
+    #   untrusted_fallbacks 墙钟未校正时期已执行的兜底复位次数（次数上限兜住 24h 限制）
+    NET_STATE_FIELDS = ("since_up", "since_wall", "link_since_up", "invalid",
+                        "last_remedy_at", "last_remedy_up", "first_remedy_at",
+                        "first_remedy_up", "last_fallback_at", "fallback_pending",
+                        "fallback_armed", "armed_up", "untrusted_fallbacks")
+
+    def _net_state(self) -> Dict:
+        """读网络判死状态。
+
+        读失败/不可解析一律按「全新一轮」处理 —— 最坏后果是窗口重新计时
+        （多等 10 分钟），绝不能反过来提前复位。
+        """
+        st = {k: 0 for k in self.NET_STATE_FIELDS}
+        raw = ""
+        try:
+            with open(NET_STATE_FILE, "r", encoding="utf-8") as f:
+                raw = f.read()
         except OSError:
-            return {"at": 0.0, "ineffective": 0}
-        if not raw:
-            return {"at": 0.0, "ineffective": 0}
-        try:
-            return {"at": float(raw), "ineffective": 0}      # 旧格式（裸时间戳）
-        except ValueError:
-            pass
-        try:
-            d = json.loads(raw)
-        except ValueError:
-            logger.warning("网络重启记录不可解析，按「未重启过」处理: %r", raw[:80])
-            return {"at": 0.0, "ineffective": 0}
-        if not isinstance(d, dict):
-            return {"at": 0.0, "ineffective": 0}
-        try:
-            at = float(d.get("at") or 0)
-        except (TypeError, ValueError):
-            at = 0.0
-        try:
-            ineff = int(d.get("ineffective") or 0)
-        except (TypeError, ValueError):
-            ineff = 0
-        return {"at": max(0.0, at), "ineffective": max(0, ineff)}
+            raw = ""
+        if raw.strip():
+            try:
+                d = json.loads(raw)
+            except ValueError:
+                logger.warning("网络判死状态不可解析，按全新一轮处理: %r", raw[:80])
+                d = None
+            if isinstance(d, dict):
+                for k in self.NET_STATE_FIELDS:
+                    v = d.get(k)
+                    if isinstance(v, (int, float)) and not isinstance(v, bool):
+                        st[k] = v
+                return st
 
-    def _save_net_reboot_record(self, rec: Dict) -> None:
+        # 旧文件迁移（v0.3.1.91~.98）：`{"at": 上次因网络复位时刻}` 或裸浮点。
+        # 迁移到 last_fallback_at，避免升级瞬间就满足 24h 间隔而立刻复位。
+        try:
+            with open(NET_STATE_LEGACY_FILE, "r", encoding="utf-8") as f:
+                legacy = (f.read() or "").strip()
+            at = 0.0
+            if legacy:
+                if legacy.startswith("{"):
+                    at = float((json.loads(legacy) or {}).get("at") or 0)
+                else:
+                    at = float(legacy)
+            if at > 0:
+                st["last_fallback_at"] = at
+                logger.info("已迁移旧网络复位记录：上次网络复位 %s",
+                            time.strftime("%Y-%m-%d %H:%M:%S",
+                                          time.localtime(at)))
+                # 迁移后删掉旧文件：留着它会在新文件损坏时「复活」远古时间戳。
+                # dry_run 不删 —— 它不会写新文件，删了等于丢信息。
+                if not self.dry_run:
+                    try:
+                        os.unlink(NET_STATE_LEGACY_FILE)
+                    except OSError:
+                        pass
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
+        return st
+
+    def _save_net_state(self, st: Dict) -> None:
         """原子写（mkstemp + os.replace）。
 
-        重启瞬间进程可能被硬件看门狗 kill，写一半的文件读回来会变成「未重启过」→
-        冷却直接失效 → 立刻二次重启。所以必须原子替换。
+        复位瞬间进程可能被硬件看门狗 kill，写一半读回来会变成「全新一轮」→
+        2 小时兜底窗口与 24h 间隔一起丢失 → 立刻二次复位。必须原子替换。
         """
-        d = os.path.dirname(NET_REBOOT_STAMP_FILE) or "."
+        d = os.path.dirname(NET_STATE_FILE) or "."
         try:
             os.makedirs(d, exist_ok=True)
-            fd, tmp = tempfile.mkstemp(prefix=".netreboot-", dir=d)
+            fd, tmp = tempfile.mkstemp(prefix=".netstate-", dir=d)
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as f:
-                    json.dump(rec, f)
-                os.replace(tmp, NET_REBOOT_STAMP_FILE)
+                    json.dump(st, f)
+                    f.flush()
+                    # 复位瞬间可能被硬件看门狗 kill：不 fsync 会读到「空/半截」文件，
+                    # 那时会被当成「全新一轮」→ 2 小时窗口与 24h 间隔一起丢失
+                    os.fsync(f.fileno())
+                os.replace(tmp, NET_STATE_FILE)
             except Exception:
                 try:
                     os.unlink(tmp)
@@ -1014,73 +1097,465 @@ class HardwareWatchdog:
                     pass
                 raise
         except OSError as e:
-            logger.warning("网络重启记录写入失败（冷却可能失效，但不阻止本次重启）: %s", e)
+            logger.warning("网络判死状态写入失败（窗口可能重算，不阻止处置）: %s", e)
 
-    def _net_reboot_gap(self, rec: Dict) -> float:
-        """当前冷却窗口（秒）：30min → 60 → 120 → 240 封顶；无效达上限 → 24h 熔断。"""
-        n = int(rec.get("ineffective") or 0)
-        if n >= NET_REBOOT_MAX_INVALID:
-            return float(NET_REBOOT_HARD_GAP)
-        if n <= 0:
-            return float(NET_REBOOT_MIN_GAP)
-        return float(min(NET_REBOOT_MIN_GAP * (2 ** n), NET_REBOOT_MAX_GAP))
+    def _vehicle_driving(self) -> Tuple[bool, str]:
+        """车在行驶？返回 (是否行驶, 说明)。
 
-    def _note_net_reboot(self) -> None:
-        """记录「因网络重启」—— 落持久分区（重启后仍生效），并保留无效计数。"""
-        rec = self._net_reboot_record()
-        rec["at"] = time.time()
-        self._save_net_reboot_record(rec)
-
-    def _verify_last_reboot(self, network_ok: bool) -> None:
-        """判定「上次网络重启是否有效」，每次启动只判一次。
-
-        时机：重启后 NET_REBOOT_VERIFY_S（10min）过的第一轮健康检查。
-        判据就是「网络自己回来了没有」——A7Z 能直接观察，不需要外部参与。
-        有效 → ineffective 清零（有效重启不该累积惩罚）；
-        无效 → ineffective+1，冷却按 `_net_reboot_gap` 指数退避。
+        说明非空但返回 False = 车态不可信（快照不可读/过期），**允许重连**。
+        判据与 v0.3.1.91 相同（age_s 与文件 mtime 双校验）：`age_s` 是文件内字段，
+        文件本身可能是几小时前写的（guard 线程死了），只看 age_s 会把
+        「一小时前的 age_s=60」当成新鲜证据。
         """
-        if self._reboot_verified:
-            return
-        rec = self._net_reboot_record()
-        at = float(rec.get("at") or 0)
-        if at <= 0:
-            self._reboot_verified = True
-            return
-        age = time.time() - at
-        if age < NET_REBOOT_VERIFY_S:
-            return                      # 还没到判定窗口，下轮再看
-        self._reboot_verified = True
-        ineff = int(rec.get("ineffective") or 0)
-        if network_ok:
-            if ineff:
-                logger.info("上次网络重启有效（网络已恢复），无效计数 %d → 0", ineff)
-            rec["ineffective"] = 0
-            self._save_net_reboot_record(rec)
-            return
-        rec["ineffective"] = ineff + 1
-        self._save_net_reboot_record(rec)
-        gap = self._net_reboot_gap(rec)
-        if rec["ineffective"] >= NET_REBOOT_MAX_INVALID:
-            logger.critical("上次网络重启无效（%d 分钟仍无网），已连续 %d 次 → "
-                           "进入熔断，%d 小时内不再重启（疑似热点/运营商无网）",
-                           int(age / 60), rec["ineffective"], int(gap / 3600))
+        try:
+            with open(GUARD_STATUS_FILE, "r", encoding="utf-8") as f:
+                snap = json.load(f)
+        except (OSError, ValueError) as e:
+            return False, "guard 快照不可读（%s），车态未知" % e
+        try:
+            if time.time() - os.path.getmtime(GUARD_STATUS_FILE) > 600:
+                return False, "guard 快照文件过期（mtime），车态未知"
+        except OSError as e:
+            return False, "guard 快照 mtime 读取失败（%s），车态未知" % e
+        v = snap.get("vehicle") if isinstance(snap.get("vehicle"), dict) else {}
+        age = v.get("age_s")
+        if not isinstance(age, (int, float)) or age > 600:
+            return False, "guard 车态过期（age_s=%s），车态未知" % age
+        if str(v.get("state") or "").strip().lower() == "driving":
+            return True, "车在行驶（state=driving）"
+        sp = v.get("speed")
+        if isinstance(sp, (int, float)) and sp > 3:
+            return True, "车在行驶（speed=%s）" % sp
+        return False, ""
+
+    def _net_remedy_allowed(self, st: Dict, now_up: float) -> Tuple[bool, str]:
+        """处置护栏：返回 (是否允许, 否决原因)。
+
+        两类动作（重连 / 兜底复位）共用同一入口，但判据分级：
+          · 冷却：距上次处置 < NET_REMEDY_COOLDOWN → 否决
+          · 熔断：连续 NET_REMEDY_MAX_INVALID 次无效且未满 NET_REMEDY_BREAKER_S
+            → 否决；满了就把计数清零重新开始（否则一次连败会永久停用）
+          · 车在行驶（state=driving 或 speed>3）→ 否决（开出去脱热点是常态）
+          · guard 快照不可读/过期 → **不否决**，只在 metrics 里留痕。
+            刻意放宽：快照过期说明 sentry 侧也有问题，若因此连「重连」都不做，
+            等于连最轻的手段一起放弃；兜底复位另有 2 小时窗口兜着。
+
+        冷却用 **uptime** 计，不用墙钟：本机无 RTC，NTP 校正会让墙钟整体跳变，
+        一次前跳就能让「刚处置过」变成「很久以前处置过」，冷却直接失效。
+        """
+        last_wall = float(st.get("last_remedy_at") or 0)
+        last_up = float(st.get("last_remedy_up") or 0)
+        invalid = int(st.get("invalid") or 0)
+        elapsed = None
+        if last_up > 0 and now_up > 0:
+            elapsed = now_up - last_up
+        elif last_wall > 0:
+            elapsed = time.time() - last_wall   # uptime 读不到时的退路
+        if elapsed is not None:
+            breaker = invalid >= NET_REMEDY_MAX_INVALID
+            gap = NET_REMEDY_BREAKER_S if breaker else NET_REMEDY_COOLDOWN
+            if elapsed < gap:
+                left = int((gap - max(0.0, elapsed)) / 60) + 1
+                if breaker:
+                    return False, ("熔断中（剩余 %d 分钟，已连续 %d 次处置无效）"
+                                   % (left, invalid))
+                return False, ("冷却中（剩余 %d 分钟，累计无效处置 %d 次）"
+                               % (left, invalid))
+            if breaker:
+                # 熔断到期：清零重新开始，否则会永远卡在「熔断」分支
+                st["invalid"] = 0
+                logger.info("网络处置熔断到期，无效计数清零，重新开始重连")
+
+        driving, why = self._vehicle_driving()
+        if driving:
+            return False, why
+        if why:
+            self.status["metrics"]["net_guard_note"] = why
+        return True, ""
+
+    def _fallback_gap_blocked(self, st: Dict, now: float) -> str:
+        """兜底复位的间隔限制。返回空串 = 允许，否则返回否决原因。
+
+        「24h 内最多一次」只有墙钟可信时才成立：兜底发生在断网期间，此时 NTP
+        还没校时，写下的 `last_fallback_at` 是假时间（2026-04-13）。用「真实现在」
+        减「假过去」恒为巨大 → 间隔永远满足 → 24h 限制形同虚设（审查已复现）。
+
+        所以分两种口径：
+          · 墙钟可信（不早于本文件 mtime）→ 按 24h 判
+          · 不可信 → 按**次数**兜底：本轮未校时时期最多 2 次，等 verify 阶段
+            网络恢复、时钟校正后再把时间戳改写成真实值
+        """
+        if not self._clock_trusted():
+            n = int(st.get("untrusted_fallbacks") or 0)
+            if n >= NET_UNTRUSTED_FALLBACK_MAX:
+                return ("时钟未校正（无 RTC）且本轮已兜底复位 %d 次 → 不再复位，"
+                        "等网络恢复校时后再计时" % n)
+            return ""
+        last_fb = float(st.get("last_fallback_at") or 0)
+        if last_fb <= 0:
+            return ""
+        gap_left = (last_fb + NET_FALLBACK_REBOOT_GAP) - now
+        if gap_left > 0:
+            return ("兜底复位间隔未到（剩余 %d 分钟，24h 内仅一次）"
+                    % (int(gap_left / 60) + 1))
+        return ""
+
+    def _clock_trusted(self) -> bool:
+        """墙钟是否可信（本机没有 RTC，冷启动会从 2026-04-13 恢复）。
+
+        判据：墙钟不得早于**本文件的 mtime**。升级包是 tar 打的，保留了构建机
+        的真实时间，所以「文件 mtime」是一个不依赖本机时钟的时间锚点。
+        否则会出现：断网期间写下的 `last_fallback_at` 是假时间（2026-04-13），
+        真实时间减它恒为巨大 → 「24h 内最多一次」形同虚设（交叉审查已用桩复现）。
+        """
+        try:
+            ref = os.path.getmtime(__file__)
+        except OSError:
+            return True                 # 读不到锚点就不阻断，宁可放行也不误锁
+        return time.time() >= ref - 86400
+
+    def _run_nmcli(self, args: List[str], timeout: int = 8) -> Tuple[bool, str]:
+        """跑一条 nmcli，返回 (是否成功, 输出摘要)。
+
+        **timeout 必须 ≤ 8 秒**：硬件看门狗 16s 超时，这个调用前后各喂一次狗，
+        实测 nmcli 卡 17s 就会触发整机复位 —— 恰好在最需要修复的时刻。
+        nmcli 自带 `--wait 5` 限制它内部等待，外部 timeout 只是保险。
+        """
+        cmd = ["nmcli", "--wait", "5"] + list(args)
+        self._pet_if_active()
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+            out = ((r.stdout or "") + (r.stderr or "")).strip().replace("\n", " ")
+            return r.returncode == 0, out[:120]
+        except Exception as e:
+            return False, str(e)[:120]
+        finally:
+            self._pet_if_active()
+
+    def _net_remedy(self, st: Dict, profile: str, link_ok: bool) -> str:
+        """执行一次网络处置，返回人类可读结果。**不动整机、不动 NetworkManager**。
+
+        M53：禁 `systemctl restart NetworkManager`（会连带打断 AP+STA 与 Web）。
+
+        为什么是「先 down 再 up」而不是只 up：对**已激活**的连接，`nmcli
+        connection up` 往往是空操作（NM 直接返回 successfully activated，
+        不重建数据面），只 up 等于把「处置无效」当常态、必然攒满 3 次。
+        先 down 打断再 up 重建（重跑 DHCP、重选 BSSID）。
+        up 失败时补一次 `device connect`，避免「down 成功、up 失败」把设备
+        留在断网状态干等下一个 10 分钟。
+        """
+        if link_ok and profile:
+            down_cmd = ["connection", "down", profile]
+            up_cmd = ["connection", "up", profile]
         else:
-            logger.warning("上次网络重启无效（%d 分钟仍无网），连续无效 %d 次 → 冷却升至 %d 分钟",
-                           int(age / 60), rec["ineffective"], int(gap / 60))
+            down_cmd = ["device", "disconnect", WLAN_IFACE]
+            up_cmd = ["device", "connect", WLAN_IFACE]
 
-    def _clear_net_invalid(self) -> None:
-        """运行期网络恢复 → 无效计数清零（保留 `at`，30min 防抖仍然有效）。
+        ok0, _out0 = self._run_nmcli(down_cmd)
+        ok, out = self._run_nmcli(up_cmd)
+        fallback_note = ""
+        if not ok:
+            ok2, out2 = self._run_nmcli(["device", "connect", WLAN_IFACE])
+            if not ok2:
+                fallback_note = "｜兜底 device connect 也失败: %s" % out2
+            ok = ok2
 
-        没有这一步会留下一个死角：熔断（24h）期间网络自己好了，`ineffective` 仍是上限值，
-        下次再断网会继续按 24h 熔断 —— 相当于「一次误判罚一天」。
+        now = time.time()
+        up = self._uptime_seconds()
+        st["last_remedy_at"] = now
+        st["last_remedy_up"] = up
+        if not st.get("first_remedy_at"):
+            st["first_remedy_at"] = now
+        # 两个标记必须**各自独立**补：verify 阶段清掉 first_remedy_up 后，
+        # 若这里只在 first_remedy_at 为空时写，uptime 会永远补不回来 →
+        # elapsed 恒为 0 → 2 小时兜底永久失效（交叉审查已复现）。
+        if not st.get("first_remedy_up"):
+            st["first_remedy_up"] = up
+        st["invalid"] = int(st.get("invalid") or 0) + 1
+        # 刻意**不**重置 since_up：让 metrics 里的「已持续 N 分钟」保持真实
+        # （否则每次处置后归零，看起来像「刚断网」）。重复处置由
+        # NET_REMEDY_COOLDOWN 挡住，不依赖窗口重置。
+
+        detail = "nmcli %s（先 %s=%s）→ %s%s" % (
+            " ".join(up_cmd), " ".join(down_cmd),
+            "成功" if ok0 else "失败",
+            "成功" if ok else ("失败：" + out), fallback_note)
+        logger.warning("网络处置第 %d 次：%s", st["invalid"], detail)
+        self.status["metrics"]["net_remedy"] = detail
+        self._notify_wecom("【A7Z】网络不通，第 %d 次自动处置：%s" % (st["invalid"], detail))
+        return detail
+
+    def _verify_fallback_reboot(self, network_ok: bool) -> None:
+        """判定「上次兜底复位是否有效」，每次启动只判一次。
+
+        时机：开机满 NET_FALLBACK_VERIFY_S 后的第一轮检查。用 uptime 而非墙钟 ——
+        本机无 RTC，冷启动读到 2026-04-13，NTP 校正后墙钟整体跳变。
+        有效 → 清无效计数与 2 小时窗口起点，保留 last_fallback_at（24h 间隔仍有效）
+        无效 → 清 armed、24h 内不再复位，只告警
         """
-        rec = self._net_reboot_record()
-        n = int(rec.get("ineffective") or 0)
-        if n <= 0:
+        if self._fallback_verified:
             return
-        logger.info("网络已恢复，网络重启无效计数 %d → 0", n)
-        rec["ineffective"] = 0
-        self._save_net_reboot_record(rec)
+        if self.dry_run:
+            return                      # --check 只读：不判定、不落盘
+        st = self._net_state()
+        if not st.get("fallback_pending"):
+            self._fallback_verified = True
+            return
+        up = self._uptime_seconds()
+        if up < NET_FALLBACK_VERIFY_S:
+            return                      # 刚起来，还没到判定窗口
+        self._fallback_verified = True
+        st["fallback_pending"] = 0
+        st["fallback_armed"] = 0
+        st["armed_up"] = 0
+        if network_ok:
+            logger.info("兜底复位有效：网络已恢复 → 无效计数清零")
+            st["invalid"] = 0
+            st["first_remedy_at"] = 0
+            st["first_remedy_up"] = 0
+            # 此刻网络已通，NTP 大概率已把墙钟校正 —— 把复位时间戳改成真实值，
+            # 否则 24h 间隔会一直拿假时间比（无 RTC）。
+            if self._clock_trusted():
+                st["last_fallback_at"] = time.time()
+                st["untrusted_fallbacks"] = 0
+        else:
+            logger.critical("兜底复位无效（开机 %d 分钟仍无网）→ 停止自动复位（有网校时后"
+                            "按 24h 计时，未校时时按次数上限）", int(up / 60))
+            # 复位没救活：2 小时窗口必须重新起算，否则 first_remedy_up 留在旧值
+            # （重启后已被回绕检查清 0）而 first_remedy_at 非 0 → 两个标记不同步，
+            # elapsed 恒为 0 → 兜底永久失效（审查已复现）
+            st["first_remedy_at"] = 0
+            st["first_remedy_up"] = 0
+            self._notify_wecom(
+                "【A7Z】兜底复位无效：开机 %d 分钟仍无网络，已停止自动复位。\n"
+                "疑似热点/运营商侧问题，请人工检查 MIFI。" % int(up / 60))
+        self._save_net_state(st)
+
+    def _armed_gate(self, st: Dict, dry: bool) -> bool:
+        """armed 期间的统一把关。返回 True = 保持致命，继续走复位流程。
+
+        车在行驶 → 撤销本次兜底。**两个分支都要过这道闸**：armed 期间链路掉了
+        会走 link_down 分支，那里若不复查，等于「开着车整机复位」。
+
+        撤销时把额度退回去（`last_fallback_at` 与次数上限都退），否则一次撤销白烧
+        一次 24h 额度；无 RTC 时两次撤销就让兜底永久停摆（交叉审查已复现）。
+        """
+        driving, why_v = self._vehicle_driving()
+        if not driving:
+            return True
+        logger.warning("兜底复位待执行，但%s → 撤销本次兜底，等停车后重新计时", why_v)
+        st["fallback_armed"] = 0
+        st["armed_up"] = 0
+        st["fallback_pending"] = 0
+        st["last_fallback_at"] = 0
+        # 只退还「次数上限」的额度：墙钟可信时用的是 last_fallback_at，不涉及计数
+        if not self._clock_trusted():
+            st["untrusted_fallbacks"] = max(
+                0, int(st.get("untrusted_fallbacks") or 0) - 1)
+        if not dry:
+            self._save_net_state(st)
+        return False
+
+    def _net_watch(self, network_ok: bool, link_ok: bool, profile: str,
+                   link_why: str, dry_run: bool = False) -> None:
+        """网络判死主逻辑（v0.3.1.99 / M161）。只写 self.status，不返回值。
+
+        三态：
+          ok          能出去 → 清所有窗口/计数，必要时补一条「已恢复」
+          link_down   wlan0 未关联 → 上游问题，走 device connect，**不参与兜底复位**
+          unreachable 链路已连但出不去 → 本机侧问题：10 分钟窗口 → 重连 → 2 小时兜底
+
+        dry_run=True（`--check` 单次诊断）：只填 metrics / issues / 日志，
+        **不处置、不写状态文件、不告警** —— 否则运维排障会顺手把设备 arm 成待复位。
+        """
+        m = self.status["metrics"]
+        dry = bool(dry_run or self.dry_run)
+        if dry:
+            m["net_dry_run"] = True
+        # 顺序要紧：先做「上次兜底复位是否有效」判定（它会写状态文件），
+        # 再读状态 —— 反过来会把它的修改用内存里的旧副本覆盖掉。
+        self._verify_fallback_reboot(network_ok)
+        st = self._net_state()
+        now_up = self._uptime_seconds()
+
+        # 状态文件里的起点比当前 uptime 还大 = 中间重启过，窗口天然失效。
+        # now_up<=0 表示 /proc/uptime 读失败，此时**不能**拿它做比较，
+        # 否则会把所有窗口清掉、兜底窗口静默归零（必须留痕）。
+        if now_up <= 0:
+            logger.warning("读取 /proc/uptime 失败（返回 %r）→ 本轮不做窗口换算，"
+                           "兜底计时可能停滞", now_up)
+            m["net_uptime_unknown"] = True
+        else:
+            for k in ("since_up", "link_since_up", "first_remedy_up"):
+                if st[k] and st[k] > now_up:
+                    st[k] = 0
+            # armed 是「等待主循环走复位流程」的临时标志。重启后它必须立刻失效，
+            # 否则重启后第一轮就判致命 → 连续 3 次 → 再复位 → 重启循环。
+            if st["armed_up"] and st["armed_up"] > now_up:
+                logger.warning("兜底复位已发生（armed_up=%.0f > uptime=%.0f）→ 解除 armed",
+                               st["armed_up"], now_up)
+                st["fallback_armed"] = 0
+                st["armed_up"] = 0
+
+        if network_ok:
+            down_s = 0
+            if st["since_up"] and now_up > 0:
+                down_s = int(now_up - st["since_up"])
+            elif st["link_since_up"] and now_up > 0:
+                down_s = int(now_up - st["link_since_up"])
+            if down_s or st["invalid"]:
+                logger.info("网络已恢复（断开约 %d 分钟，累计处置 %d 次）",
+                            max(0, down_s) // 60, int(st["invalid"]))
+                if not dry:
+                    self._notify_wecom(
+                        "【A7Z】网络已恢复：断开约 %d 分钟，期间自动处置 %d 次。"
+                        % (max(0, down_s) // 60, int(st["invalid"])))
+            st["since_up"] = 0
+            st["link_since_up"] = 0
+            st["invalid"] = 0
+            st["first_remedy_at"] = 0
+            st["first_remedy_up"] = 0
+            # 只有「复位还没真的发生」时才撤销 pending（同一开机内网络自愈，
+            # armed 仍在）。重启后的第一轮 armed 已被 armed_up 检查清掉，
+            # pending 必须留着让 10 分钟后的 verify 校正 last_fallback_at、
+            # 清次数上限 —— 否则 24h 间隔永远拿假时间比，等于没限流。
+            arm_pending = bool(st["fallback_armed"])
+            st["fallback_armed"] = 0
+            st["armed_up"] = 0
+            if arm_pending and now_up > 0:
+                # uptime 读不到时无法区分「同一开机自愈」与「刚重启完」，
+                # 此时宁可留着 pending 让 verify 处理，也不要丢掉 24h 校正机会
+                st["fallback_pending"] = 0
+            if self._clock_trusted():
+                # 时钟还没校正时不动次数上限：NTP 不通但 ICMP 通的场景下，
+                # 每轮都清一次会让上限被反复重置、失去兜底作用
+                st["untrusted_fallbacks"] = 0
+            m["net_state"] = "ok"
+            if not dry:
+                self._save_net_state(st)
+            return
+
+        if not link_ok:
+            m["net_state"] = "link_down"
+            m["net_link_reason"] = link_why
+            if not st["link_since_up"]:
+                st["link_since_up"] = now_up
+                st["since_wall"] = int(time.time())
+            st["since_up"] = 0          # 链路断了不算「出不去」窗口
+            held = int(now_up - st["link_since_up"]) if now_up > 0 else 0
+            m["net_link_down_s"] = held
+            self.status["issues"].append(
+                "网络不可达：%s（已持续 %d 分 %d 秒）"
+                % (link_why, held // 60, held % 60))
+            # 已 armed 但链路中途掉了：**不能**让连续不健康计数清零，否则兜底
+            # 会被链路抖动无限期挂起（一边每 15s 复位计数、一边等不到复位）。
+            # 但仍要过车态闸 —— 否则「开着车掉热点」也会整机复位。
+            if st.get("fallback_armed"):
+                if not self._armed_gate(st, dry):
+                    return                  # 撤销时 _armed_gate 已落盘
+                m["net_fatal"] = True
+                self.status["issues"].append("已决定兜底整机复位（链路中途断开）")
+                self.status["healthy"] = False
+                if not dry:
+                    self._save_net_state(st)
+                return
+            if held >= NET_LINK_DOWN_WINDOW_S:
+                allowed, why = self._net_remedy_allowed(st, now_up)
+                if allowed:
+                    if dry:
+                        m["net_remedy_dry"] = "nmcli device connect %s（未执行）" % WLAN_IFACE
+                    else:
+                        self._net_remedy(st, profile="", link_ok=False)
+                else:
+                    m["net_remedy_blocked"] = why
+            if not dry:
+                self._save_net_state(st)
+            return
+
+        # 链路已连、出不去 —— 唯一可能算「本机侧故障」的状态
+        m["net_state"] = "unreachable"
+        m["net_profile"] = profile
+        if not st["since_up"]:
+            st["since_up"] = now_up
+            st["since_wall"] = int(time.time())
+        st["link_since_up"] = 0
+        held = int(now_up - st["since_up"]) if now_up > 0 else 0
+        m["net_unreachable_s"] = held
+        self.status["issues"].append(
+            "网络不可达：wlan0 已关联(%s) 但出不去（已持续 %d 分 %d 秒）"
+            % (profile or "?", held // 60, held % 60))
+
+        # 已决定兜底复位：必须**每轮**保持 healthy=False，直到主循环走完
+        # 「连续 3 次不健康」通道。只在置位那一轮返回 False 是不够的 ——
+        # 下一轮窗口已被重置、条件不再成立，healthy 会翻回 True，连续计数清零，
+        # 复位永远不会发生（v0.3.1.66 同型缺陷的死代码教训）。
+        if st.get("fallback_armed"):
+            if not self._armed_gate(st, dry):
+                return
+            m["net_fatal"] = True
+            self.status["issues"].append("已决定兜底整机复位（等待连续不健康计数）")
+            self.status["healthy"] = False
+            if not dry:
+                self._save_net_state(st)
+            return
+
+        if held < NET_FATAL_WINDOW_S:
+            if not dry:
+                self._save_net_state(st)
+            return
+
+        allowed, why = self._net_remedy_allowed(st, now_up)
+        if not allowed:
+            m["net_remedy_blocked"] = why
+            if not dry:
+                self._save_net_state(st)
+            return
+
+        if dry:
+            m["net_remedy_dry"] = "nmcli connection down/up %s（未执行）" % (profile or "?")
+            return
+
+        self._net_remedy(st, profile=profile, link_ok=True)
+        first_up = float(st.get("first_remedy_up") or 0)
+        now = time.time()
+        # 2 小时窗口用 uptime 计：墙钟在无 RTC 冷启动 + NTP 校正后会整体跳变，
+        # 用墙钟会出现「一开机就算满 2 小时」→ 立刻兜底复位
+        elapsed = (now_up - first_up) if (first_up and now_up > 0
+                                         and first_up <= now_up) else 0
+        m["net_remedy_elapsed_s"] = int(elapsed)
+        if elapsed < NET_FALLBACK_REBOOT_S:
+            self._save_net_state(st)
+            return
+        blocked = self._fallback_gap_blocked(st, now)
+        if blocked:
+            m["net_fatal_blocked"] = blocked
+            self._save_net_state(st)
+            return
+
+        logger.critical(
+            "网络已连续 %.0f 分钟不可达、自动处置 %d 次仍无效 → 兜底复位整机一次",
+            elapsed / 60.0, int(st.get("invalid") or 0))
+        st["fallback_armed"] = 1
+        st["armed_up"] = now_up
+        st["fallback_pending"] = 1
+        # 兜底发生在断网期间，墙钟可能是假时间（无 RTC）。可信才写时间戳，
+        # 不可信就只记次数 —— 用假时间算 24h 间隔恒为满足，等于没限流
+        if self._clock_trusted():
+            st["last_fallback_at"] = now
+        else:
+            st["untrusted_fallbacks"] = int(st.get("untrusted_fallbacks") or 0) + 1
+            logger.warning("墙钟未校正（本机无 RTC），本次不写 last_fallback_at，"
+                           "改用次数上限（已用 %d/%d）",
+                           st["untrusted_fallbacks"], NET_UNTRUSTED_FALLBACK_MAX)
+        m["net_fatal"] = True
+        self.status["issues"].append(
+            "网络已 %.0f 分钟不可达、处置 %d 次无效 → 兜底复位整机"
+            % (elapsed / 60.0, int(st.get("invalid") or 0)))
+        self.status["healthy"] = False
+        self._notify_wecom(
+            "【A7Z】网络已 %.0f 分钟不可达、自动处置 %d 次均无效，将兜底复位整机一次"
+            "（24 小时内只会发生一次）。" % (elapsed / 60.0, int(st.get("invalid") or 0)))
+        self._save_net_state(st)
 
     def run_health_check(self) -> Dict:
         """
@@ -1140,6 +1615,8 @@ class HardwareWatchdog:
         self.status["metrics"]["services"] = {}
         service_all_ok = True
         for service in CRITICAL_SERVICES:
+            # N4：`systemctl status` 单个最坏 8s，两个就 16s —— 每个之间补喂一次
+            self._pet_if_active()
             svc_status = self.check_service_status(service)
             self.status["metrics"]["services"][service] = svc_status
             if not svc_status.get("active"):
@@ -1148,34 +1625,21 @@ class HardwareWatchdog:
         if not service_all_ok:
             self.status["healthy"] = False
 
-        # 6. 网络检查（v0.3.1.91：连续不可达才算故障，单次抖动不算）
+        # 6. 网络检查（v0.3.1.99 / M161：链路前置 + 10 分钟窗口 + 重连阶梯）
+        # N4：这一段最耗时（3 次 ping 各 2s + web 5s），先补喂一次狗，
+        # 避免整轮检查逼近 16s 硬件窗口被误判成卡死。
+        self._pet_if_active()
         network = self.check_network_connectivity()
         self.status["metrics"]["network"] = network
-        # v0.3.1.91：顺手判定「上次网络重启是否有效」（每次启动只判一次）
-        self._verify_last_reboot(network)
-        if not network:
-            self._net_fail_streak += 1
-            self.status["metrics"]["net_fail_streak"] = self._net_fail_streak
-            self.status["issues"].append(
-                "网络不可达（连续 %d/%d 次）" % (self._net_fail_streak, NET_FATAL_STREAK))
-            if self._net_fail_streak >= NET_FATAL_STREAK:
-                allowed, why = self._net_fatal_allowed()
-                if allowed:
-                    self.status["metrics"]["net_fatal"] = True
-                    self.status["issues"].append(
-                        "网络连续不可达 %d 次且护栏通过 → 判为致命" % self._net_fail_streak)
-                    self.status["healthy"] = False
-                else:
-                    # 护栏否决：车在开 / guard 快照过期 / 冷却中 —— 都记下来，便于复盘
-                    self.status["metrics"]["net_fatal_blocked"] = why
-        else:
-            if self._net_fail_streak:
-                logger.info("网络已恢复（此前连续不可达 %d 次）", self._net_fail_streak)
-                # 恢复瞬间清一次无效计数：否则熔断期内网络自己好了，
-                # ineffective 仍是 3，下次断网还要白等 24h
-                self._clear_net_invalid()
-            self._net_fail_streak = 0
-            self.status["metrics"]["net_fail_streak"] = 0
+        link_ok, profile, link_why = self.wlan_link_info()
+        self.status["metrics"]["wlan_link"] = {
+            "connected": link_ok, "profile": profile, "reason": link_why}
+        try:
+            self._net_watch(network, link_ok, profile, link_why)
+        except Exception as e:
+            # 网络判死是「兜底中的兜底」，它自己抛异常绝不能连累整轮健康检查
+            logger.error("网络判死逻辑异常（已忽略）: %s", e)
+        self._pet_if_active()
 
         # 7. Web 服务检查
         web_ok = self.check_web_service()
@@ -1198,7 +1662,8 @@ class HardwareWatchdog:
                 "journald 探针连续 %d 次测不出来（非确认故障）" % self._jprobe_unknown)
 
         # 保存状态
-        self._save_status()
+        if not self.dry_run:            # --check 只读，不能覆盖 daemon 的状态文件
+            self._save_status()
 
         return self.status
 
@@ -1361,11 +1826,16 @@ class HardwareWatchdog:
                                 "连续 %d 次健康检查失败，准备触发硬件重启...",
                                 max_failures,
                             )
-                            # v0.3.1.91：若是「网络致命」触发，先记 4h 冷却戳——
-                            # 否则 MIFI 本身没网时会变成重启风暴（重启后照样不通）
+                            # v0.3.1.99：网络类复位只剩「2 小时兜底」一条通道，
+                            # armed 标志与 24h 间隔戳都已在 _net_watch 里落盘，这里只记账
                             if (status.get("metrics") or {}).get("net_fatal"):
-                                self._note_net_reboot()
-                                logger.critical("本次复位由网络故障触发，已记 4h 冷却戳")
+                                logger.critical(
+                                    "本次复位由网络兜底触发（重连无效满 %d 小时，"
+                                    "24 小时内仅一次）", NET_FALLBACK_REBOOT_S // 3600)
+                                # 落盘再复位：硬复位打断 journal 写入正是 .journal~
+                                # 损坏的成因（12-04）。这一步只为降低概率。
+                                self._pre_reboot_flush()
+
                             # 不喂狗、不关闭看门狗，让硬件看门狗超时触发重启
                             self._want_reboot = True
 
@@ -1440,6 +1910,10 @@ def main():
     watchdog = HardwareWatchdog()
 
     if args.check:
+        # v0.3.1.99：`--check` 是诊断命令，**必须只读**。
+        # 否则排障时会顺手改写 data/watchdog_net_state.json，甚至把设备 arm 成
+        # 待复位（交叉审查实测：跑一次 --check 后 daemon 3 轮就整机复位）。
+        watchdog.dry_run = True
         status = watchdog.run_health_check()
         print(json.dumps(status, ensure_ascii=False, indent=2))
         exit(0 if status["healthy"] else 1)
