@@ -61,6 +61,9 @@ KEEP_FILES = 2                   # 保留 kernel_live.log + .1
 # 每次 read 最多取 8KB；/dev/kmsg 一条记录即一次 read 返回。
 READ_CHUNK = 8192
 POLL_TIMEOUT = 1.0               # select 轮询超时（秒）
+# v0.3.1.98（M160）：轮转检查周期。不能每条都 stat（内核日志高峰时每秒几十条），
+# 也不能只在开机检查一次 —— 那正是 43.8MB 从不轮转的原因。
+ROTATE_CHECK_S = 30.0
 
 # ── 日志（仅 INFO 启动信息，运行时不在每行刷 logging 避免刷屏） ──
 logging.basicConfig(
@@ -78,14 +81,19 @@ def ensure_data_dir():
 
 def parse_record(raw):
     """
-    解析一条 /dev/kmsg 原始记录。
+    解析一条 /dev/kmsg 原始记录，返回 ``(usec, message_bytes)``。
 
     kmsg 每条形如::
         <pri>,<seq>,<usec>,<flags>;<message>
         <pri>,<seq>,<usec>,-;<message>     # 有的版本 flags 字段为 '-'
 
-    返回 (timestamp_str, message_bytes)。解析失败时返回 (None, raw)，
-    **绝不丢行**——原样交给上层写盘。
+    **``usec`` 是自开机起的单调微秒数，不是 Unix 时间戳。**
+    早期实现直接 ``usec // 1_000_000`` 交给 ``localtime()``，于是所有行都被写成
+    ``1970-01-01 08:xx:xx``（实测 43.8MB 日志里没有一行真实日期）——
+    那不是"时间戳不准"，是整个时间轴错位，事后完全无法和 journal / 事件对时。
+    换算统一交给 ``BootClock``，本函数只负责**如实取出**这个数。
+
+    header 解析失败时返回 ``(None, raw)``，**绝不丢行**——原样交给上层写盘。
     """
     # message 部分在第一个 ';' 之后；';' 之前是 <pri>,<seq>,<usec>,<flags>
     semi = raw.find(b";")
@@ -96,33 +104,83 @@ def parse_record(raw):
     header = raw[:semi]
     message = raw[semi + 1:]
 
-    # header 形如 b"<pri>,<seq>,<usec>,<flags>" 或带前导 '<' 已包含在 pri 内
-    # 例：b"6,12345,1695000000123,-"
+    # header 形如 b"6,12345,1695000000123,-"
     parts = header.split(b",")
     if len(parts) >= 3:
-        usec_field = parts[2]
         try:
-            usec = int(usec_field)
-            sec = usec // 1_000_000
-            ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(sec))
-            return ts, message
-        except (ValueError, OverflowError, OSError):
-            # 时间戳字段异常，回退到原样
+            return int(parts[2]), message
+        except (ValueError, OverflowError):
             return None, raw
     return None, raw
 
 
+class BootClock:
+    """把 /dev/kmsg 的「开机相对微秒」换算成墙钟时间。
+
+    为什么不能直接用 ``usec`` 当 epoch
+    ----------------------------------
+    kmsg 第 3 字段是**自本次开机起的单调微秒**。旧实现 ``localtime(usec//1e6)``
+    得到的是 1970-01-01 08:xx:xx（epoch 附近 + 本地时区），整份日志时间轴全错。
+
+    为什么不用 ``time.time() - usec/1e6``
+    ------------------------------------
+    那等价于假设「锚点固定」；本机**没有 RTC**，开机后 NTP 校正会让墙钟整体跳变，
+    固定锚点会把跳变前所有记录的换算值一起带偏。这里按 ``uptime`` 周期刷新锚点，
+    跳变只影响跳变前那一段（最多错一次），且锚点用 ``time.monotonic()`` 判老化，
+    不受墙钟跳变影响。
+    """
+
+    def __init__(self, refresh_s=60.0):
+        self._refresh_s = refresh_s
+        self._anchor_wall = None      # 开机时刻（墙钟 epoch）
+        self._anchor_mono = None      # 上次刷锚点时的 monotonic
+
+    @staticmethod
+    def _uptime_s():
+        """读 /proc/uptime，失败返回 None。"""
+        try:
+            with open("/proc/uptime", "r") as f:
+                return float((f.read() or "0").split()[0])
+        except (OSError, ValueError, IndexError):
+            return None
+
+    def refresh(self, mono_now):
+        up = self._uptime_s()
+        if up is None:
+            return
+        self._anchor_wall = time.time() - up
+        self._anchor_mono = mono_now
+
+    def wall(self, usec, mono_now):
+        """usec（开机相对微秒）→ epoch 秒。锚点不可用时返回 None。"""
+        stale = (self._anchor_mono is None
+                 or (mono_now - self._anchor_mono) >= self._refresh_s)
+        if stale:
+            self.refresh(mono_now)
+        if self._anchor_wall is None:
+            return None
+        return self._anchor_wall + (usec / 1_000_000.0)
+
+
 def maybe_rotate():
-    """写前检查并轮转：>= MAX_BYTES 时把 .log 覆盖成 .log.1。"""
+    """写前检查并轮转：>= MAX_BYTES 时把 .log 覆盖成 .log.1。
+
+    返回 True 表示**确实发生了轮转** —— 调用方必须据此重开写句柄。
+    否则 ``os.replace`` 之后旧 fd 仍指向被改名的 inode，继续写会全部落进
+    ``.1``，而 ``kernel_live.log`` 从此不再增长（实测就是 43.8MB 卡着不动）。
+    """
     try:
         if os.path.getsize(LOG_FILE) >= MAX_BYTES:
             os.replace(LOG_FILE, LOG_FILE + ".1")
             log.info("轮转：%s -> %s", LOG_FILE, LOG_FILE + ".1")
+            return True
+        return False
     except FileNotFoundError:
         # 文件还不存在，无需轮转
-        pass
+        return False
     except OSError as e:
         log.warning("轮转检查失败（继续）: %s", e)
+        return False
 
 
 def open_kmsg():
@@ -140,10 +198,15 @@ def run(dry_run):
 
     fd = None
     out = None
+    clock = BootClock()
+    last_rotate_check = 0.0
     try:
         if not dry_run:
             fd = open_kmsg()
-            out = open(LOG_FILE, "ab", buffering=1)  # 行缓冲
+            # 二进制模式下 buffering=1（行缓冲）不生效；也不要用 buffering=0 ——
+            # RawIOBase.write 允许短写，磁盘满时会**静默截断半行**（旧缓冲写会抛异常）。
+            # 用默认缓冲 + 每条 flush：write 保证写全，flush 保证落盘时机。
+            out = open(LOG_FILE, "ab")
 
         while True:
             # 非阻塞模式下，先用 select 等待可读，1s 超时避免空转
@@ -195,18 +258,53 @@ def run(dry_run):
                 records = [ln for ln in data.split(b"\n") if ln]
 
             for rec in records:
-                ts, message = parse_record(rec)
-                if ts is not None:
-                    out_line = ts.encode("ascii") + b" " + message + b"\n"
-                else:
-                    # 解析失败：原样落盘，时间戳用当前本地时间兜底
-                    fallback = time.strftime("%Y-%m-%d %H:%M:%S")
-                    out_line = fallback.encode("ascii") + b" " + message + b"\n"
+                # v0.3.1.98（M160）：usec 是开机相对微秒，必须经 BootClock 换算；
+                # 换算不出（/proc/uptime 不可读）才用当前墙钟兜底，且不再谎报历史时间。
+                mono_now = time.monotonic()
+                usec, message = parse_record(rec)
+                epoch = clock.wall(usec, mono_now) if usec is not None else None
+                if epoch is None:
+                    epoch = time.time()
+                try:
+                    ts = time.strftime("%Y-%m-%d %H:%M:%S",
+                                       time.localtime(epoch))
+                except (OSError, ValueError, OverflowError):
+                    ts = time.strftime("%Y-%m-%d %H:%M:%S")
+                # 同时落盘「开机后第几秒」：本机无 RTC，NTP 校正前墙钟可能落在 1970
+                # （开机早期的内核回放段尤其如此）。有 uptime 偏移，即便墙钟错了也能
+                # 精确定位到「开机后第几秒」，不会因为时间轴失真丢掉取证价值。
+                offset = ("[+%.3f]" % (usec / 1_000_000.0)) if usec is not None else "[+?]"
+                out_line = (ts.encode("ascii") + b" " + offset.encode("ascii")
+                            + b" " + message + b"\n")
 
                 if dry_run:
                     sys.stdout.buffer.write(out_line)
                     sys.stdout.buffer.flush()
                 else:
+                    # 周期检查轮转（v0.3.1.98）：真的轮转了就必须重开句柄，
+                    # 否则旧 fd 继续写进已被改名的 .1，主文件永远不再增长。
+                    if mono_now - last_rotate_check >= ROTATE_CHECK_S:
+                        last_rotate_check = mono_now
+                        if maybe_rotate():
+                            try:
+                                out.close()
+                            except OSError:
+                                pass
+                            try:
+                                out = open(LOG_FILE, "ab")
+                                log.info("已重开写句柄: %s", LOG_FILE)
+                            except OSError as e:
+                                # 就地降级，**不 raise**：抛出去会让 main() 重开 kmsg，
+                                # 从头回放整个 ring buffer（重复写最多 8MB），
+                                # 磁盘仍满时还形成 2s 一次的无限重试。
+                                log.error("重开写句柄失败（下轮重试）: %s", e)
+                                out = None
+                    if out is None:
+                        try:
+                            out = open(LOG_FILE, "ab")
+                            log.info("写句柄已恢复: %s", LOG_FILE)
+                        except OSError:
+                            continue      # 本轮丢掉这一条，下轮再试
                     out.write(out_line)
                     out.flush()
     except (KeyboardInterrupt, SystemExit):

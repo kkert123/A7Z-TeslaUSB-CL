@@ -215,6 +215,8 @@ class Config:
         # _ensure_journald_heal_service() 装到 /etc/systemd/system 并 enable。
         "journald_heal.py",
         "services/teslausb-journald-heal.service",
+        "services/teslausb-journald-prune.service",
+        "services/teslausb-journald-prune.timer",
         # requirements (2026-07-26 v0.3.0 — 升级包必须包含，否则新 venv 无依赖)
         "requirements.txt",
         # boombox + lightshow + wrap + license_plate (2026-07-26 — app_helpers.py 依赖)

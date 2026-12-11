@@ -13,6 +13,7 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -92,6 +93,42 @@ class TestVerifyParse(_TmpRoot):
                                     jh.verify_failures)
         self.assertEqual(found, [])
 
+    # ── v0.3.1.98（M160）：ANSI 颜色码与自洽校验 ───────────────────
+    def test_ansi_colored_fail_parsed(self):
+        """真机实测：journalctl --verify 的 FAIL 行带 ANSI 前缀。
+
+        原始字节形如 ``\\x1b[0;1;38;5;185mFAIL: /path (Bad message)\\x1b[0m``，
+        旧实现 line.strip().startswith("FAIL:") 一条都匹配不上（8 个损坏全漏）。
+        """
+        d = os.path.join(jh.JOURNAL_ROOT, "abc")
+        os.makedirs(d, exist_ok=True)
+        esc = "\x1b[0;1;38;5;185m"
+        reset = "\x1b[0m"
+        sample = (
+            "%sFAIL: %s/system@0002.journal~ (Bad message)%s\n"
+            "PASS: %s/system@0003.journal\n" % (esc, d, reset, d))
+        found, ok, active = self._with((1, sample, ""), jh.verify_failures)
+        self.assertTrue(ok, "带颜色的 FAIL 行必须被解析出来，usable 应为 True")
+        self.assertEqual(len(found), 1, "必须识别出 1 个损坏文件，而不是 0 个")
+        self.assertTrue(found[0].endswith("system@0002.journal~"))
+        self.assertEqual(active, [])
+
+    def test_rc1_but_no_fail_is_unusable(self):
+        """rc=1 却解析不出任何 FAIL = 解析失败，必须判不可用（不能当「无损坏」）。
+
+        这正是 2026-12-11 的假阴性：8 个真实损坏被静默放过，自愈报 state=ok。
+        """
+        found, ok, active = self._with((1, "\x1b[31mSOMETHING ELSE\x1b[0m\n", ""),
+                                       jh.verify_failures)
+        self.assertEqual(found, [])
+        self.assertFalse(ok, "rc=1 且解析出 0 条 → 必须 usable=False，绝不可当无损坏")
+        self.assertEqual(active, [])
+
+    def test_rc0_with_no_output_is_usable(self):
+        """rc=0 且无输出 = 真的没损坏，仍应 usable。"""
+        self.assertEqual(self._with((0, "", ""), jh.verify_failures),
+                         ([], True, []))
+
 
 class TestIsolateGuard(_TmpRoot):
     def test_reject_outside_root(self):
@@ -145,6 +182,16 @@ class TestParseExport(unittest.TestCase):
         recs = jh._parse_export("_UID=0\nMESSAGE=line1\nline2\n\n")
         self.assertEqual(len(recs), 1)
         self.assertIn("line2", recs[0]["MESSAGE"])
+
+    def test_ansi_wrapped_values_still_match(self):
+        """v0.3.1.98（M160）：值被颜色码包裹时仍要能取到干净的 _UID。
+
+        若 _UID 变成 "0\\x1b[0m"，等值比较 v == "0" 会失败 → 探针假 failed。
+        """
+        recs = jh._parse_export("\x1b[33m_UID=0\x1b[0m\nMESSAGE=n123\n\n")
+        self.assertEqual(len(recs), 1)
+        self.assertEqual(recs[0]["_UID"], "0")
+        self.assertEqual(recs[0]["MESSAGE"], "n123")
 
 
 class TestProbeTriState(_TmpRoot):
@@ -222,6 +269,123 @@ class TestActiveJournalInfo(_TmpRoot):
         with open(os.path.join(jh.CORRUPT_DIR, "abc", "system.journal"), "w") as f:
             f.write("x")
         self.assertEqual(jh.active_system_journal_info(), (None, 0))
+
+
+class TestPruneTilde(_TmpRoot):
+    """`.journal~` 残留清理（v0.3.1.98 / J5）。
+
+    实测背景：24 个 ~ 文件 457MB 占 journal 目录 78%，其中 8 个损坏（129MB）。
+    规则：损坏→隔离留证；10 分钟内的→不动（可能在 rotate 中）；超期→删除。
+    """
+
+    def _mk(self, name, age_days, size=1024):
+        d = os.path.join(jh.JOURNAL_ROOT, "abc")
+        os.makedirs(d, exist_ok=True)
+        p = os.path.join(d, name)
+        with open(p, "wb") as f:
+            f.write(b"x" * size)
+        t = time.time() - age_days * 86400
+        os.utime(p, (t, t))
+        return p
+
+    def _with(self, corrupt, fn, usable=True):
+        orig = jh.verify_failures
+        jh.verify_failures = lambda: (list(corrupt), usable, [])
+        try:
+            return fn()
+        finally:
+            jh.verify_failures = orig
+
+    def test_classification(self):
+        bad = self._mk("system@bad.journal~", 5)
+        old = self._mk("system@old.journal~", 5)
+        young = self._mk("system@young.journal~", 1)
+        fresh = self._mk("system@fresh.journal~", 0)
+        rep = self._with([bad], lambda: jh.prune_tilde(keep_days=3, dry_run=True))
+        self.assertEqual(rep["scan"], 4)
+        self.assertEqual(rep["fail_isolated"], [bad], "损坏的应进隔离名单")
+        self.assertIn(old, rep["deleted"], "超期且完好 → 删除")
+        self.assertIn(young, rep["kept_young"], "未超期 → 保留")
+        self.assertIn(fresh, rep["kept_recent"], "10 分钟内 → 保留（可能在 rotate）")
+
+    def test_dry_run_touches_nothing(self):
+        old = self._mk("system@old.journal~", 5)
+        self._with([], lambda: jh.prune_tilde(keep_days=3, dry_run=True))
+        self.assertTrue(os.path.exists(old), "dry-run 绝不能删任何文件")
+
+    def test_real_run_deletes_and_frees(self):
+        old = self._mk("system@old.journal~", 5, size=2048)
+        rep = self._with([], lambda: jh.prune_tilde(keep_days=3, dry_run=False))
+        self.assertFalse(os.path.exists(old), "超期文件应被删除")
+        self.assertIn(old, rep["deleted"])
+        self.assertEqual(rep["freed_bytes"], 2048)
+
+    def test_non_tilde_untouched(self):
+        """只碰 `.journal~`，普通归档与活动文件一概不动。"""
+        d = os.path.join(jh.JOURNAL_ROOT, "abc")
+        os.makedirs(d, exist_ok=True)
+        keep = os.path.join(d, "system@0001-0002.journal")
+        active = os.path.join(d, "system.journal")
+        for p in (keep, active):
+            with open(p, "wb") as f:
+                f.write(b"y" * 100)
+            t = time.time() - 30 * 86400
+            os.utime(p, (t, t))
+        rep = self._with([], lambda: jh.prune_tilde(keep_days=3, dry_run=False))
+        self.assertTrue(os.path.exists(keep), "普通归档文件不得被删")
+        self.assertTrue(os.path.exists(active), "活动文件不得被删")
+        self.assertEqual(rep["deleted"], [])
+
+    # ── 审查补丁（v0.3.1.98 代码审查阶段补的 3 条）─────────────────
+    def test_aborts_when_verify_unusable(self):
+        """verify 不可用时必须整轮放弃 —— 失去判断力时不得动手。"""
+        old = self._mk("system@old.journal~", 5)
+        rep = self._with([], lambda: jh.prune_tilde(keep_days=3, dry_run=False),
+                         usable=False)
+        self.assertTrue(rep["aborted"], "应明确标记中止原因")
+        self.assertTrue(os.path.exists(old), "verify 不可用时绝不允许删任何文件")
+        self.assertEqual(rep["deleted"], [])
+
+    def test_recent_corrupt_not_isolated(self):
+        """近期产生的损坏文件也可能正在 rotate 中，不能移走。"""
+        fresh_bad = self._mk("system@freshbad.journal~", 0)
+        old_bad = self._mk("system@oldbad.journal~", 5)
+        rep = self._with([fresh_bad, old_bad],
+                         lambda: jh.prune_tilde(keep_days=3, dry_run=True))
+        self.assertIn(fresh_bad, rep["kept_recent"], "10 分钟内的损坏件 → 保留")
+        self.assertIn(old_bad, rep["fail_isolated"], "超期的损坏件 → 隔离")
+
+    def test_keep_days_floor(self):
+        """keep_days=0 必须被夹到 1 —— 否则一次误输入删光所有历史 ~ 文件。"""
+        p = self._mk("system@halfday.journal~", 0.5)     # 12 小时前
+        rep = self._with([], lambda: jh.prune_tilde(keep_days=0, dry_run=False))
+        self.assertTrue(os.path.exists(p), "0 天应被夹到 1 天，12 小时的文件必须留下")
+        self.assertEqual(rep["deleted"], [])
+
+    def test_clock_anomaly_aborts(self):
+        """mtime 距今 > 365 天 = 墙钟不可信（无 RTC 设备会跳到未来），整轮放弃。
+
+        没有这道闸，一次时钟跳变就会把 24 个 .journal~ 全判成"超期"删光。
+        """
+        p = self._mk("system@future.journal~", 400)      # 400 天前
+        rep = self._with([], lambda: jh.prune_tilde(keep_days=3, dry_run=False))
+        self.assertTrue(rep["aborted"], "时钟异常必须中止整轮")
+        self.assertTrue(os.path.exists(p), "时钟异常时绝不能删任何文件")
+        self.assertEqual(rep["deleted"], [])
+
+    def test_delete_budget_limits_batch(self):
+        """单次释放量受预算约束（分批清理，误判时可恢复）。"""
+        files = [self._mk("system@old%d.journal~" % i, 10, size=1024)
+                 for i in range(4)]
+        old_budget = jh.PRUNE_DELETE_BUDGET
+        jh.PRUNE_DELETE_BUDGET = 2048        # 只够删 2 个
+        try:
+            rep = self._with([], lambda: jh.prune_tilde(keep_days=3, dry_run=False))
+        finally:
+            jh.PRUNE_DELETE_BUDGET = old_budget
+        self.assertEqual(len(rep["deleted"]), 2, "预算内只删 2 个")
+        self.assertEqual(len(rep["skipped_budget"]), 2, "其余记入「预算用尽」")
+        self.assertEqual(sum(os.path.exists(f) for f in files), 2)
 
 
 if __name__ == "__main__":

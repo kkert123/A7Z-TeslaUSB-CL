@@ -1204,6 +1204,11 @@ RTC_TIMER = "teslausb-rtc-sync.timer"
 # v0.3.1.96 / 方案 J2+J3+J4：journald 自愈与参数调优
 JHEAL_SVC = "teslausb-journald-heal.service"
 JHEAL_SVC_DST = "/etc/systemd/system/" + JHEAL_SVC
+# v0.3.1.98（J5）：每日清理 rotate 中断残留 .journal~
+JPRUNE_SVC = "teslausb-journald-prune.service"
+JPRUNE_TIMER = "teslausb-journald-prune.timer"
+JPRUNE_SVC_DST = "/etc/systemd/system/" + JPRUNE_SVC
+JPRUNE_TIMER_DST = "/etc/systemd/system/" + JPRUNE_TIMER
 # 注意文件名要排在既有的 `99-a7z-limits.conf` **之后**：journald 的 drop-in 按
 # 文件名字典序生效，后者覆盖前者。't' > 'l'，所以 99-a7z-tuning.conf 的
 # SystemMaxFileSize=16M 能盖住 limits 里的 64M（2026-12-10 真机核对发现）。
@@ -1689,6 +1694,61 @@ def _ensure_journald_heal_service():
         return False, f"确保 {JHEAL_SVC} 异常: {e}"
 
 
+def _ensure_journald_prune_timer():
+    """每日清理 ``.journal~`` 残留（v0.3.1.98 / J5）—— 安装并 enable timer。
+
+    为什么必须是 timer 而不能只给 CLI：``.journal~`` 是**持续产生**的
+    （每次 rotate 被打断就留一个，实测 24 个 / 457MB 占 journal 目录 78%）。
+    只发布一个没人调用的子命令 = 需求实际未生效。
+
+    返回 (ok, msg)：True 已处理 / None 无需处理 / False 失败（警告不阻断）。
+    """
+    base = os.path.join(os.path.dirname(os.path.abspath(__file__)), "services")
+    touched = False
+    for name, dst in ((JPRUNE_SVC, JPRUNE_SVC_DST),
+                      (JPRUNE_TIMER, JPRUNE_TIMER_DST)):
+        src = os.path.join(base, name)
+        if not os.path.isfile(src):
+            return False, f"单元源文件缺失: {src}"
+        try:
+            with open(src, "r", encoding="utf-8") as f:
+                want = f.read()
+            have = ""
+            if os.path.isfile(dst):
+                try:
+                    with open(dst, "r", encoding="utf-8") as f:
+                        have = f.read()
+                except OSError:
+                    have = ""
+            if have == want:
+                continue
+            tmp = "/tmp/" + name
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(want)
+            os.chmod(tmp, 0o644)
+            rc, _o, err = _run(["cp", "-f", tmp, dst], timeout=30)
+            if rc != 0:
+                return False, f"安装 {name} 失败: {err}"
+            touched = True
+        except OSError as e:
+            return False, f"安装 {name} 异常: {e}"
+
+    if touched:
+        _run(["systemctl", "daemon-reload"], timeout=30)
+
+    rc, out, _e = _run(["systemctl", "is-enabled", JPRUNE_TIMER], timeout=15)
+    if not (out or "").strip().startswith("enabled"):
+        rc2, _o, err = _run(["systemctl", "enable", "--now", JPRUNE_TIMER],
+                            timeout=40)
+        if rc2 != 0:
+            return False, f"enable {JPRUNE_TIMER} 失败: {err}"
+        return True, f"已安装并启用 {JPRUNE_TIMER}（每日 04:00 清理 .journal~）"
+    if touched:
+        _run(["systemctl", "start", JPRUNE_TIMER], timeout=30)
+        return True, f"已更新 {JPRUNE_TIMER}"
+    return None, ""
+
+
 def startup_self_heal():
     """启动期幂等自愈（v0.3.1.56 / M75）——供 app.py 开机调用，补齐钩子自举缺口。
 
@@ -1714,6 +1774,8 @@ def startup_self_heal():
                # v0.3.1.96：先让调优配置生效（会 restart journald，顺带重建
                # 可能已 NULL 的 system_journal 句柄），再由 heal 服务做探针收尾
                _ensure_journald_tuning, _ensure_journald_heal_service,
+               # v0.3.1.98（J5）：清理 rotate 中断残留的 .journal~（每日 timer）
+               _ensure_journald_prune_timer,
                _refresh_project_services):
         try:
             ok, msg = fn()

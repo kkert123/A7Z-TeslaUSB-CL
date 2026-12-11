@@ -1,0 +1,21 @@
+[Unit]
+Description=TeslaUSB A7Z journald .journal~ 残留清理（rotate 中断产物）
+Documentation=https://github.com/kkert123/A7Z-TeslaUSB-CL
+After=systemd-journald.service local-fs.target
+Wants=systemd-journald.service
+ConditionPathIsDirectory=/var/log/journal
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+WorkingDirectory=/opt/radxa_data/teslausb
+# verify 要扫全部归档（实测 585MB 约 20~40s），再逐个判断/删除；
+# 老设备 eMMC 慢，给足 10 分钟，超时只记失败不会影响别的单元。
+TimeoutStartSec=600
+# 3 = 保留最近 3 天。脚本内部还有三道闸：verify 不可用则整轮放弃、
+# mtime 距今 > 365 天视为时钟异常放弃、单次释放上限 200MB。
+ExecStart=/usr/bin/python3 -u /opt/radxa_data/teslausb/journald_heal.py --prune-tilde 3
+# 本单元可能在 journal 本身不可写时运行，结果另写文件，不依赖 journal 取证
+StandardOutput=append:/var/log/teslausb-journald-prune.log
+StandardError=append:/var/log/teslausb-journald-prune.log

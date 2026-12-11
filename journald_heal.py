@@ -44,10 +44,26 @@ import argparse
 import atexit
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import time
+
+# v0.3.1.98（M160）：journalctl 的 --verify 输出**带 ANSI 颜色转义码**：
+#   \x1b[0;1;38;5;185mFAIL: /var/log/journal/…/system@….journal~ (Bad message)\x1b[0m
+# 之前用 line.strip().startswith("FAIL:") 判断 → 行首是 \x1b[…，**一条都匹配不上**，
+# 于是 verify 明明报了 8 个损坏文件，本函数却返回 found=0 / usable=True，
+# 静默判定「无损坏」（2026-12-11 真机实证的假阴性）。
+# 双保险：① 这里用正则剥掉转义序列；② run() 注入 SYSTEMD_COLORS=0 从源头关闭着色。
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def strip_ansi(text):
+    """去掉 ANSI 颜色/控制序列，返回纯文本（None 安全）。"""
+    if not text:
+        return ""
+    return ANSI_ESCAPE_RE.sub("", text)
 
 JOURNAL_ROOT = "/var/log/journal"
 # L2（v0.3.1.97）：损坏文件移出 journal root —— 放进 root 内会被 --verify 反复扫到、
@@ -55,6 +71,12 @@ JOURNAL_ROOT = "/var/log/journal"
 CORRUPT_DIR = "/var/lib/teslausb/journald-corrupt"
 CORRUPT_KEEP = 20            # 最多保留的损坏文件份数（超出按 mtime 删最旧）
 RESULT_FILE = "/opt/radxa_data/teslausb/data/journald_heal_result.json"
+# v0.3.1.98（J5）：清理结果单独成文件 —— 绝不能覆盖 RESULT_FILE，
+# 那里面的 boot_id 是开机自愈的幂等判据，被覆盖会导致下次开机重复跑自愈。
+PRUNE_RESULT_FILE = "/opt/radxa_data/teslausb/data/journald_prune_result.json"
+# 单次清理最多释放多少：457MB 一次清空虽然"干净"，但无 RTC 设备上一次时钟误判
+# 就会不可逆地删光全部历史 .journal~。分批（每天 200MB）是可恢复的前提。
+PRUNE_DELETE_BUDGET = 200 * 1048576
 BOOT_ID_FILE = "/proc/sys/kernel/random/boot_id"
 
 # 停 journald 必须连 socket 一起停，否则任何进程写 /dev/log 都会通过 socket
@@ -83,9 +105,23 @@ def log(msg):
 
 
 def run(args, timeout=30):
-    """执行命令，返回 (rc, stdout, stderr)；任何异常都折算成 rc=127/124，绝不抛。"""
+    """执行命令，返回 (rc, stdout, stderr)；任何异常都折算成 rc=127/124，绝不抛。
+
+    v0.3.1.98（M160）：统一注入 ``SYSTEMD_COLORS=0`` —— systemd 工具在 stdout/stderr
+    不是 tty 时**仍可能**给 FAIL 行上色（实测 systemd 247 的 ``journalctl --verify``
+    就是如此），一旦上色，所有按行首前缀做的解析全部静默失效。关掉着色是源头修复。
+    """
+    env = dict(os.environ)
+    env["SYSTEMD_COLORS"] = "0"
+    env["SYSTEMD_PAGER"] = "cat"
+    env["LC_ALL"] = "C"
     try:
-        r = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+        # text=True 会按**父进程** locale 解码，子进程的 LC_ALL=C 只管它自己的输出编码。
+        # 若输出里出现非 ASCII（例如本地化的错误文案），父进程解码会抛 UnicodeDecodeError，
+        # 被下面的 except 折成 rc=127 → verify 判不可用 → prune 整轮放弃（越需要越用不了）。
+        # 显式 utf-8 + errors="replace" 保证「解码永远不失败」。
+        r = subprocess.run(args, capture_output=True, timeout=timeout, env=env,
+                           encoding="utf-8", errors="replace")
         return r.returncode, (r.stdout or ""), (r.stderr or "")
     except subprocess.TimeoutExpired:
         return 124, "", "timeout(%ss)" % timeout
@@ -186,11 +222,14 @@ def verify_failures():
     text = (out or "") + "\n" + (err or "")
     found, active = [], []
     skip = _active_journal_names()
+    raw_fail_lines = 0
     for line in text.splitlines():
-        line = line.strip()
+        # v0.3.1.98（M160）：先剥 ANSI 再判前缀 —— 否则行首是 \x1b[…] 全部漏检
+        line = strip_ansi(line).strip()
         # 形如：FAIL: /var/log/journal/<id>/system@xxx.journal~ (Bad message)
         if not line.startswith("FAIL:"):
             continue
+        raw_fail_lines += 1
         rest = line[len("FAIL:"):].strip()
         path = rest.split(" (")[0].strip()
         if not os.path.isabs(path):
@@ -204,6 +243,18 @@ def verify_failures():
     usable = rc in (0, 1)
     if not usable:
         log("verify 不可用（rc=%s），跳过隔离，直接探针判定" % rc)
+    elif rc == 1 and not found and not active:
+        # ── 自洽校验（v0.3.1.98 / M160）───────────────────────────────
+        # rc=1 意为「verify 检出了问题」，却一个 FAIL 都解析不出来 —— 两者矛盾。
+        # 唯一解释是输出没被正确解析（颜色码 / 本地化 / 新版本换了前缀）。
+        # **绝不能当成「无损坏」**：2026-12-11 就是在这里静默放过了 8 个真实
+        # 损坏文件（129MB），自愈报 state=ok 而实际坏文件全在场。
+        log("verify rc=1 但未解析出任何 FAIL（输出格式异常）→ 判不可用，交由探针判定")
+        for s in [strip_ansi(l).strip() for l in text.splitlines() if l.strip()][:5]:
+            log("  输出样本: %s" % s[:160])
+        usable = False
+    if raw_fail_lines and not found:
+        log("原始 FAIL 行 %d 条，全部因「活跃文件」或路径非法被排除" % raw_fail_lines)
     if active:
         log("排除 %d 个活跃 journal 文件（写入中，尾部不完整属正常）" % len(active))
     return found, usable, active
@@ -288,6 +339,179 @@ def isolate(paths, dry_run=False):
     return moved, errors
 
 
+def _snapshot_open_inodes():
+    """返回「当前被任意进程打开的 inode」集合 (st_dev, st_ino)。
+
+    为什么需要（审查发现）：``.journal~`` 平时是 rotate 的**已完成**中间态，删掉无害；
+    但 rotate 卡住时 journald 仍持有它的 fd —— 此时 ``unlink`` 不释放 inode，
+    而它后续的 rename 会得到 ENOENT，**那一次 rotate 永久失败**
+    （正是 ``system_journal`` 变 NULL 的老故障路径）。
+
+    一次性快照而非逐文件扫 /proc：24 个候选文件 × 上千 fd，逐次扫是十几万次 stat。
+    非 Linux / 无权限时返回空集合（不阻塞正常清理）。
+    """
+    held = set()
+    try:
+        pids = [d for d in os.listdir("/proc") if d.isdigit()]
+    except OSError:
+        return held
+    for pid in pids:
+        fd_dir = "/proc/%s/fd" % pid
+        try:
+            fds = os.listdir(fd_dir)
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                st = os.stat(os.path.join(fd_dir, fd))
+            except OSError:
+                continue
+            held.add((st.st_dev, st.st_ino))
+    return held
+
+
+def prune_tilde(keep_days=3, dry_run=False, recent_guard_s=600):
+    """清理 journald rotate 中断留下的 ``.journal~`` 残留（v0.3.1.98 / J5）。
+
+    ``.journal~`` 是 rotate 的**中间态**：正常流程是「``system.journal`` 改名为
+    ``system@xxx.journal~`` → 新建 ``system.journal`` → 把 ``~`` 改成最终归档名」，
+    全程毫秒级。一旦旋转被打断（硬复位、journald 被杀），``~`` 就永久留在原地。
+
+    2026-12-11 实测：24 个 ``~`` 共 457MB，占 journal 目录的 **78%**，
+    其中 8 个（129MB）在 92% 处 ``Bad message`` —— 而自愈当时因 ANSI 解析缺陷
+    把这 8 个全放过了（M160）。
+
+    规则（方案 B）：
+      1. verify 判 FAIL 的 → 移到 ``corrupt/`` 留证，**绝不 rm**
+      2. mtime 在 ``recent_guard_s`` 内的 → 跳过（可能正在被 rotate）
+      3. 其余年龄 > ``keep_days`` 的 → 删除（能读，但属历史归档）
+
+    返回 dict 供调用方打印/落盘。
+    """
+    report = {"scan": 0, "fail_isolated": [], "deleted": [], "kept_recent": [],
+              "kept_young": [], "errors": [], "freed_bytes": 0,
+              "aborted": "", "skipped_held": [], "skipped_budget": []}
+
+    # 下限保护（审查发现）：keep_days=0 会把所有 10 分钟以上的 ~ 全删掉，
+    # 一次误输入就是一次不可逆的历史日志丢失。最少保留 1 天。
+    keep_days = max(1, int(keep_days))
+
+    corrupt, usable, _active = verify_failures()
+    # 安全阀（审查发现）：verify 不可用时**不知道哪些是坏的**，此时若照删不误，
+    # 等于「在失去判断力的情况下动手」。整轮放弃，只报错，等人来看。
+    if not usable:
+        report["aborted"] = "verify 不可用，拒绝执行清理（避免误删/误隔离）"
+        report["errors"].append(report["aborted"])
+        return report
+    corrupt_set = set(os.path.realpath(p) for p in corrupt)
+
+    candidates = []
+    try:
+        for entry in os.listdir(JOURNAL_ROOT):
+            d = os.path.join(JOURNAL_ROOT, entry)
+            if not os.path.isdir(d):
+                continue
+            if os.path.realpath(d) == os.path.realpath(CORRUPT_DIR):
+                continue
+            try:
+                names = os.listdir(d)
+            except OSError:
+                continue
+            for name in names:
+                if not name.endswith(".journal~"):
+                    continue
+                p = os.path.join(d, name)
+                try:
+                    candidates.append((p, os.path.getmtime(p), os.path.getsize(p)))
+                except OSError as e:
+                    report["errors"].append("%s: %s" % (p, e))
+    except OSError as e:
+        report["errors"].append("列目录失败: %s" % e)
+        return report
+
+    report["scan"] = len(candidates)
+
+    now = time.time()
+
+    # ── 时钟合理性（审查发现，高危）──────────────────────────────
+    # 本机**没有 RTC**：开机早期墙钟可能落在 1970 或"未来"（fake-hwclock 的旧值），
+    # NTP 校正是**整体跳变**。若墙钟在"未来"，now - mtime 会虚高几万天 →
+    # 一次就把全部历史 .journal~ 判成"超期"删光，不可逆。
+    # 判据：任何文件年龄超过 365 天 = 时钟不可信 = 整轮放弃（真实设备不会跑那么久）。
+    MAX_REASONABLE_AGE = 365 * 86400
+    weird = [(p, now - m) for p, m, _s in candidates if (now - m) > MAX_REASONABLE_AGE]
+    if weird:
+        report["aborted"] = (
+            "时钟异常：%d 个文件 mtime 距今超过 365 天（无 RTC 设备墙钟漂移？）"
+            "→ 拒绝执行，避免误删全部历史" % len(weird))
+        report["errors"].append(report["aborted"])
+        return report
+
+    # ── 1. 损坏的先隔离（复用 isolate 的统一安全逻辑：只动 JOURNAL_ROOT 内的文件）
+    # 审查补丁：损坏的若是**近期产生**的，同样不动 —— 它可能正处在 rotate 中途，
+    # journald 还持有该 inode 的 fd，移走会让这次 rotate 永远完不成（反而制造新的残留）。
+    bad = []
+    for p, mtime, _size in candidates:
+        if os.path.realpath(p) not in corrupt_set:
+            continue
+        if now - mtime < recent_guard_s:
+            report["kept_recent"].append(p)
+            continue
+        bad.append(p)
+    if bad:
+        moved, errs = isolate(bad, dry_run=dry_run)
+        report["fail_isolated"] = bad if dry_run else moved
+        report["errors"].extend(errs)
+
+    # ── 2. 其余按年龄处置
+    # 审查补丁：① 删前查「是否有进程正持有这个 inode」（journald rotate 卡住时会），
+    # 持有中的 unlink 不释放 inode，且会让它后续 rename 得到 ENOENT → rotate 永久失败；
+    # ② 单次释放设上限，防止一次误判把 457MB 全清掉（分批清理是可恢复的前提）。
+    held_inodes = _snapshot_open_inodes()
+    freed = 0
+    for p, mtime, size in candidates:
+        if os.path.realpath(p) in corrupt_set:
+            continue
+        age = now - mtime
+        if age < recent_guard_s:
+            report["kept_recent"].append(p)
+            continue
+        if age < keep_days * 86400:
+            report["kept_young"].append(p)
+            continue
+        try:
+            st = os.stat(p)
+            if (st.st_dev, st.st_ino) in held_inodes:
+                report["skipped_held"].append(p)
+                log("跳过（仍被进程持有）: %s" % p)
+                continue
+        except OSError as e:
+            report["errors"].append("%s: %s" % (p, e))
+            continue
+        if freed + size > PRUNE_DELETE_BUDGET:
+            report["skipped_budget"].append(p)
+            log("跳过（单次清理预算 %.0fMB 已用尽，下次再清）: %s"
+                % (PRUNE_DELETE_BUDGET / 1048576.0, p))
+            continue
+        if dry_run:
+            log("[dry-run] 将删除超期残留: %s (%.1fMB, %d 天前)"
+                % (p, size / 1048576.0, age // 86400))
+            report["deleted"].append(p)
+            report["freed_bytes"] += size
+            freed += size
+            continue
+        try:
+            os.unlink(p)
+            report["deleted"].append(p)
+            report["freed_bytes"] += size
+            freed += size
+            log("已删除超期残留: %s (%.1fMB, %d 天前)"
+                % (p, size / 1048576.0, age // 86400))
+        except OSError as e:
+            report["errors"].append("%s: %s" % (p, e))
+    return report
+
+
 def _parse_export(text):
     """把 ``journalctl -o export`` 输出切成记录列表（dict）。
 
@@ -295,7 +519,9 @@ def _parse_export(text):
     只要不把续行误当成新记录，字段配对就是对的。
     """
     records, cur, last_key = [], {}, None
-    for line in (text or "").splitlines():
+    # v0.3.1.98（M160）：export 一般不带颜色，但一旦带了，字段值会变成
+    # "0\x1b[0m" 而使 _UID=0 的等值比较失败 → 假 failed。入口统一剥一层，代价为零。
+    for line in strip_ansi(text or "").splitlines():
         if not line.strip():
             if cur:
                 records.append(cur)
@@ -391,12 +617,77 @@ def _write_result(result):
         log("写结果文件失败: %s" % e)
 
 
+def _run_prune(args):
+    """``--prune-tilde`` 入口。结果写独立文件，不覆盖自愈结果 json。"""
+    # 与 prune_tilde 内部的 clamp 保持一致：日志与落盘记录不得谎报实际执行值
+    # （审查发现：原实现日志写 "keep_days=0" 而实际按 1 天执行，不可逆操作与审计记录不符）
+    days = max(1, int(args.prune_tilde))
+    log("=== .journal~ 清理开始（keep_days=%d dry_run=%s）===" % (days, args.dry_run))
+    rep = prune_tilde(keep_days=days, dry_run=args.dry_run)
+    if rep.get("aborted"):
+        log("已中止：%s" % rep["aborted"])
+    log("扫描 .journal~  : %d 个" % rep["scan"])
+    log("隔离损坏        : %d 个" % len(rep["fail_isolated"]))
+    for p in rep["fail_isolated"][:12]:
+        log("  隔离: %s" % p)
+    log("删除超期        : %d 个，释放 %.1fMB"
+        % (len(rep["deleted"]), rep["freed_bytes"] / 1048576.0))
+    for p in rep["deleted"][:12]:
+        log("  删除: %s" % p)
+    log("保留(10 分钟内) : %d 个（可能正在 rotate）" % len(rep["kept_recent"]))
+    log("保留(未超期)    : %d 个" % len(rep["kept_young"]))
+    if rep["skipped_held"]:
+        log("跳过(进程持有)  : %d 个" % len(rep["skipped_held"]))
+    if rep["skipped_budget"]:
+        log("跳过(预算用尽)  : %d 个（下次运行继续）" % len(rep["skipped_budget"]))
+    for e in rep["errors"][:10]:
+        log("  错误: %s" % e)
+
+    # 中止也要落盘：否则监控看不到「因 verify 不可用 / 时钟异常而放弃」，
+    # 表现为"清理好像跑了但什么都没发生"（审查发现）
+    if not args.dry_run:
+        try:
+            os.makedirs(os.path.dirname(PRUNE_RESULT_FILE), exist_ok=True)
+            tmp = PRUNE_RESULT_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({
+                    "ts": int(time.time()),
+                    "ts_human": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "keep_days": days,
+                    "aborted": rep.get("aborted", ""),
+                    "scan": rep["scan"],
+                    "fail_isolated": rep["fail_isolated"],
+                    "deleted_count": len(rep["deleted"]),
+                    "freed_mb": round(rep["freed_bytes"] / 1048576.0, 1),
+                    "kept_recent": len(rep["kept_recent"]),
+                    "kept_young": len(rep["kept_young"]),
+                    "skipped_held": len(rep["skipped_held"]),
+                    "skipped_budget": len(rep["skipped_budget"]),
+                    "errors": rep["errors"],
+                }, f, ensure_ascii=False, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, PRUNE_RESULT_FILE)
+        except OSError as e:
+            log("写清理结果失败: %s" % e)
+    log("=== .journal~ 清理结束 ===")
+    if rep.get("aborted") or rep["errors"]:
+        return 1
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser(description="A7Z journald 开机自愈")
     ap.add_argument("--dry-run", action="store_true", help="只打印，不动作")
     ap.add_argument("--skip-verify", action="store_true",
                     help="跳过 verify（只在已知 journal 很大、赶时间时用）")
+    ap.add_argument("--prune-tilde", nargs="?", const=3, type=int, metavar="DAYS",
+                    help="清理 rotate 中断残留的 .journal~（默认保留最近 3 天）；"
+                         "损坏的移入 corrupt/ 留证，超期的删除。可与 --dry-run 组合先看清单")
     args = ap.parse_args()
+
+    if args.prune_tilde is not None:
+        return _run_prune(args)
 
     started = time.time()
     steps = []

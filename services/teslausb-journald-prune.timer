@@ -1,0 +1,15 @@
+[Unit]
+Description=TeslaUSB A7Z 每日清理 journald .journal~ 残留
+Documentation=https://github.com/kkert123/A7Z-TeslaUSB-CL
+
+[Timer]
+# 每天 04:00（车通常在充电/闲置，CPU 与 IO 都空）。
+# RandomizedDelaySec 避免与其它每日任务撞在同一秒。
+OnCalendar=*-*-* 04:00:00
+RandomizedDelaySec=600
+# 错过（当天没上电）则开机后补跑一次 —— 清理是幂等的，补跑无害
+Persistent=true
+AccuracySec=5min
+
+[Install]
+WantedBy=timers.target

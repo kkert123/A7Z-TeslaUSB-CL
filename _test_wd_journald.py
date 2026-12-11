@@ -206,5 +206,44 @@ class TestCheckPolicy(unittest.TestCase):
         self.assertTrue(all(t is not None and t <= 10 for t in timeouts), timeouts)
 
 
+class TestHealthyLogThrottle(unittest.TestCase):
+    """心跳日志降噪（v0.3.1.98 / M160）。
+
+    原实现每轮（5s）写一条 INFO → 186 万行 / 139MB。
+    现规则：恢复那一轮必写；常态每 HEALTHY_LOG_EVERY 轮写一条。
+    """
+
+    def setUp(self):
+        self.w = wd.HardwareWatchdog()
+
+    def test_first_round_logs(self):
+        self.w._healthy_rounds = 1
+        self.assertTrue(self.w._should_log_healthy(False), "首轮应写一条，便于确认在跑")
+
+    def test_throttled_in_between(self):
+        self.w._healthy_rounds = 2
+        self.assertFalse(self.w._should_log_healthy(False))
+        self.w._healthy_rounds = wd.HEALTHY_LOG_EVERY - 1
+        self.assertFalse(self.w._should_log_healthy(False))
+
+    def test_periodic_round_logs(self):
+        self.w._healthy_rounds = wd.HEALTHY_LOG_EVERY + 1
+        self.assertTrue(self.w._should_log_healthy(False), "满一个周期应写一条")
+
+    def test_recovery_always_logs(self):
+        self.w._healthy_rounds = 3
+        self.assertTrue(self.w._should_log_healthy(True), "从失败恢复必须写，不看节流")
+
+    def test_ratio_is_12x(self):
+        """一个周期内只写 1 条 —— 与旧行为（每轮 1 条）相比降 12 倍。"""
+        w = self.w
+        n = 0
+        for r in range(1, wd.HEALTHY_LOG_EVERY * 5 + 1):
+            w._healthy_rounds = r
+            if w._should_log_healthy(False):
+                n += 1
+        self.assertEqual(n, 5, "5 个周期应只写 5 条")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

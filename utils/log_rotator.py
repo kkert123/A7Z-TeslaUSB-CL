@@ -26,9 +26,17 @@ LOG_FILES = [
     '/var/log/teslausb-notify-retry.log',
     '/var/log/wifi-smart-switch.log',
     '/var/log/teslausb-wifi.log',      # v0.3.1.59：web 层 wifi 动作持久日志（D2）
+    # v0.3.1.98（M160）：此前漏配 → 每 5 秒一条「健康检查通过」，涨到 139MB / 186 万行。
+    # 该文件与 journald 是**双写**的（同一条 INFO 既进 journal 也进文件），不轮转等于
+    # 两处同时膨胀。注意：/etc/logrotate.d/teslausb 是历史遗留的死配置（A7Z 未装
+    # logrotate 包），真正生效的只有本脚本 + teslausb-logrotate.timer。
+    '/var/log/teslausb-watchdog.log',
 ]
 ROTATE_KEEP = 7       # 保留最近 7 份
 MAX_SIZE = 10 * 1024 * 1024  # 10MB 强制轮转
+# v0.3.1.98（M160）：超大文件不再 copy2 —— 139MB copy 一份要瞬时占双倍空间，
+# 在 28G 根分区 + eMMC 上既慢又增加写坏风险。改为流式 gzip（只多出压缩后的大小）。
+COMPRESS_OVER = 50 * 1024 * 1024
 
 
 def needs_rotation(filepath):
@@ -39,12 +47,54 @@ def needs_rotation(filepath):
         return False
 
 
+def _rotate_big(filepath, size):
+    """超大日志：流式 gzip 成 ``.1.gz``，再把原文件截断。
+
+    与 copy2 语义的区别只在「不产生一份未压缩副本」：139MB 的文件直接 copy
+    要瞬时双倍空间，而 gzip 后通常只剩 3~5%，既保留证据又不撑爆分区。
+    """
+    dst = f"{filepath}.1.gz"
+    tmp = dst + ".tmp"
+    try:
+        with open(filepath, 'rb') as fin, gzip.open(tmp, 'wb') as fout:
+            shutil.copyfileobj(fin, fout, 1024 * 1024)
+        # 压缩**成功之后**才动旧归档：否则中途 ENOSPC/IO 错会变成
+        # 「上一份归档被删了、新的也没生成」，一次故障丢掉两份日志（审查发现）
+        try:
+            if os.path.isfile(f"{filepath}.1"):
+                os.unlink(f"{filepath}.1")
+        except OSError:
+            pass
+        os.replace(tmp, dst)          # 原子覆盖旧 .1.gz
+        with open(filepath, 'wb') as f:
+            f.truncate(0)
+        new_size = os.path.getsize(dst) if os.path.isfile(dst) else 0
+        print(f"  [BIG] {filepath}: {size // 1024 // 1024}MB -> "
+              f"{dst} ({new_size // 1024}KB)")
+    except OSError as e:
+        print(f"  [WARN] {filepath}: 超大文件压缩失败 ({e})", file=sys.stderr)
+        try:
+            if os.path.isfile(tmp):
+                os.unlink(tmp)
+        except OSError:
+            pass
+
+
 def rotate_log(filepath):
     """轮转单个日志文件"""
     if not os.path.isfile(filepath):
         return
 
     cleanup_old(filepath)
+
+    # v0.3.1.98（M160）：超大文件走压缩分支，避免 copy2 撑出双倍占用
+    try:
+        cur_size = os.path.getsize(filepath)
+    except OSError:
+        cur_size = 0
+    if cur_size >= COMPRESS_OVER:
+        _rotate_big(filepath, cur_size)
+        return
 
     # 复制当前日志 → .1，清空原文件（copytruncate 等效）
     rotated = f"{filepath}.1"
@@ -79,14 +129,18 @@ def rotate_log(filepath):
 def cleanup_old(filepath):
     """滚动轮转编号 + 删除超过保留数量的旧日志"""
     # .6 → .7, .5 → .6, ... .1 → .2
+    # v0.3.1.98（M160）：**同时滚动 .gz**。原实现只滚无后缀的 .{i}，
+    # 于是 _rotate_big 产出的 .1.gz 永远不会被滚成 .2.gz / 不会被回收，
+    # 目录里会长期并存「.1（未压缩）+ .1.gz」，白占空间。
     for i in range(ROTATE_KEEP, 0, -1):
-        src = f"{filepath}.{i}"
-        dst = f"{filepath}.{i + 1}"
-        if os.path.isfile(src):
-            try:
-                os.replace(src, dst)
-            except OSError:
-                pass
+        for suffix in ('', '.gz'):
+            src = f"{filepath}.{i}{suffix}"
+            dst = f"{filepath}.{i + 1}{suffix}"
+            if os.path.isfile(src):
+                try:
+                    os.replace(src, dst)
+                except OSError:
+                    pass
 
     # 删除超过保留数量的旧文件
     for i in range(ROTATE_KEEP + 1, ROTATE_KEEP + 20):
@@ -105,7 +159,12 @@ def main():
 
     for logfile in LOG_FILES:
         if needs_rotation(logfile):
-            print(f"  轮转: {logfile} ({os.path.getsize(logfile) // 1024 // 1024}MB)")
+            # getsize 与判定之间文件可能被删/重建，取不到就报 -1，不要抛
+            try:
+                mb = os.path.getsize(logfile) // 1024 // 1024
+            except OSError:
+                mb = -1
+            print(f"  轮转: {logfile} ({mb}MB)")
             rotate_log(logfile)
             rotated += 1
 

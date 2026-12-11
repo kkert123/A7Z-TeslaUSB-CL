@@ -147,6 +147,13 @@ JOURNALD_PR_TIMEOUT = 3
 JOURNALD_ALERT_CFG = "/opt/radxa_data/teslausb/config/sentry.json"
 JOURNALD_ALERT_KEY_NAMES = ("wecom_sentry_webhook_key", "wecom_guard_webhook_key")
 
+# ── 心跳日志降噪（v0.3.1.98 / M160）────────────────────────────────
+# 原来每轮（interval=5s）都写一条 `[INFO] 健康检查通过`，累积 186 万行 / 139MB，
+# 而 /var/log/teslausb-watchdog.log 从未进轮转清单 → 无上限增长。
+# 改为：状态变化（不健康→健康）立即写；常态每 HEALTHY_LOG_EVERY 轮汇总一条。
+# interval=5s 时 ≈ 每分钟一条，信息量（CPU/内存趋势）保留，写入量降 12 倍。
+HEALTHY_LOG_EVERY = 12
+
 
 class HardwareWatchdog:
     """硬件看门狗监控器"""
@@ -174,6 +181,8 @@ class HardwareWatchdog:
         self._jprobe_notify_at = 0.0     # 上次 BROKEN 告警时刻（防重复轰炸）
         self._journald_metric = {"ok": None, "fail_streak": 0,
                                  "unknown_streak": 0, "state": "init"}
+        # v0.3.1.98（M160）：心跳日志降噪的状态
+        self._healthy_rounds = 0          # 连续健康轮数（失败清零）
         self._wecom_key_cached = None
         self.status = {
             "healthy": True,
@@ -509,6 +518,18 @@ class HardwareWatchdog:
             self._pet_if_active()
 
     # ── journald 静默停写探针（v0.3.1.96 / 方案 J1）──────────────────
+    def _should_log_healthy(self, recovered: bool) -> bool:
+        """心跳日志节流判定（v0.3.1.98 / M160）。
+
+        原来每轮都写 INFO，5s 一轮 → 186 万行 / 139MB。改为：
+          · 从失败恢复的那一轮 —— 必写（这是最重要的信号）
+          · 常态每 HEALTHY_LOG_EVERY 轮写一条（首轮即写）
+        抽成独立方法是为了能被单测覆盖：节流逻辑写死在主循环里就只能靠肉眼验证。
+        """
+        if recovered:
+            return True
+        return (self._healthy_rounds % HEALTHY_LOG_EVERY) == 1
+
     def probe_journald(self) -> Tuple[str, Dict]:
         """写一条唯一 tag 的日志再读回来，判断 system journal 是否还能写。
 
@@ -1311,14 +1332,23 @@ class HardwareWatchdog:
                         self.pet_watchdog()
 
                     if status["healthy"]:
+                        prev_fail = consecutive_failures
                         consecutive_failures = 0
-                        logger.info(
-                            "健康检查通过，CPU: %.1f%%, 内存: %.1f%%",
-                            status["metrics"].get("cpu_load", 0),
-                            status["metrics"].get("memory", {}).get("percent", 0),
-                        )
+                        self._healthy_rounds += 1
+                        recovered = (prev_fail > 0)
+                        # v0.3.1.98（M160）：不再每 5 秒一条（原 186 万行 / 139MB）。
+                        # 恢复瞬间必写；常态每 HEALTHY_LOG_EVERY 轮汇总一条。
+                        if self._should_log_healthy(recovered):
+                            logger.info(
+                                "健康检查通过，CPU: %.1f%%, 内存: %.1f%%%s",
+                                status["metrics"].get("cpu_load", 0),
+                                status["metrics"].get("memory", {}).get("percent", 0),
+                                ("（此前失败 %d 次后恢复）" % prev_fail) if recovered
+                                else ("（连续正常 %d 轮）" % self._healthy_rounds),
+                            )
                     else:
                         consecutive_failures += 1
+                        self._healthy_rounds = 0
                         logger.warning(
                             "健康检查失败 (%d/%d): %s",
                             consecutive_failures,
