@@ -1518,12 +1518,16 @@ def _ensure_journald_tuning():
     """
     want = (
         "[Journal]\n"
-        "# A7Z v0.3.1.96（2026-12-04 journald 静默停写事故后新增）\n"
+        "# A7Z v0.3.1.97（2026-12-04 journald 静默停写事故后新增）\n"
         "# 默认 5min；缩到 30s，把「复位瞬间未落盘窗口」缩短 10 倍\n"
         "SyncIntervalSec=30s\n"
-        "# 本文件排在 99-a7z-limits.conf 之后，**有意覆盖**其中的 SystemMaxFileSize=64M：\n"
-        "# 单文件 16M 让「损坏时最多丢 16M」；总量 SystemMaxUse=600M 仍由 limits 负责\n"
+        "# 单文件 64M -> 16M：损坏时最多丢 16M（本文件排在 99-a7z-limits.conf 之后，\n"
+        "# 字典序 t > l，因此**有意覆盖**其中可能存在的 64M）\n"
         "SystemMaxFileSize=16M\n"
+        "# 总量上限由**本文件**负责（v0.3.1.97 / M159）：ops/journald-limit.sh 写的\n"
+        "# 99-a7z-limits.conf 既不随包、也没有任何代码创建它，全新设备上根本不存在，\n"
+        "# 旧注释「总量由 limits 负责」在那种设备上是假的\n"
+        "SystemMaxUse=600M\n"
     )
     try:
         have = ""
@@ -1533,36 +1537,46 @@ def _ensure_journald_tuning():
                     have = f.read()
             except OSError:
                 have = ""
-        if have == want:
-            return None, ""
-
-        d = os.path.dirname(JOURNALD_TUNING_DST)
-        os.makedirs(d, exist_ok=True)
-        tmp = JOURNALD_TUNING_DST + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            f.write(want)
-            f.flush()
-            os.fsync(f.fileno())
-        os.chmod(tmp, 0o644)
-        os.replace(tmp, JOURNALD_TUNING_DST)
-        rc, _o, err = _run(["systemctl", "restart", "systemd-journald"],
-                           timeout=25)
-        if rc != 0:
-            return False, f"写入 {JOURNALD_TUNING_DST} 但重启 journald 失败: {err}"
+        changed = (have != want)
+        if changed:
+            d = os.path.dirname(JOURNALD_TUNING_DST)
+            os.makedirs(d, exist_ok=True)
+            tmp = JOURNALD_TUNING_DST + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(want)
+                f.flush()
+                os.fsync(f.fileno())
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, JOURNALD_TUNING_DST)
+            rc, _o, err = _run(["systemctl", "restart", "systemd-journald"],
+                               timeout=25)
+            if rc != 0:
+                return False, f"写入 {JOURNALD_TUNING_DST} 但重启 journald 失败: {err}"
 
         # 回读**最终合并值**：写完不算数，被后续 drop-in 覆盖才算白干
-        # （2026-12-10 真机就是 50-a7z-tuning.conf 被 99-a7z-limits.conf 覆盖）
+        # （2026-12-10 真机就是 50-a7z-tuning.conf 被 99-a7z-limits.conf 覆盖）。
+        # v0.3.1.97（M159）：**内容没变也要复核** —— 原来只在 changed 分支校验，
+        # 一旦别的 drop-in 后来插到更后面，永远发现不了（与 M158 同一类错误）。
         eff = _journald_effective_values()
+        if not eff:
+            # docstring 承诺「无法验证只提示、不判失败」，v0.3.1.96 这里反着写了
+            import logging
+            logging.getLogger(__name__).warning(
+                "journald 生效值无法验证（systemd-analyze 不可用），跳过校验")
+            return None, ""
         bad = []
-        if eff.get("SyncIntervalSec") != "30s":
-            bad.append("SyncIntervalSec=%s" % eff.get("SyncIntervalSec"))
-        if eff.get("SystemMaxFileSize") != "16M":
-            bad.append("SystemMaxFileSize=%s" % eff.get("SystemMaxFileSize"))
+        for k, v in (("SyncIntervalSec", "30s"),
+                     ("SystemMaxFileSize", "16M"),
+                     ("SystemMaxUse", "600M")):
+            if eff.get(k) != v:
+                bad.append("%s=%s(期望 %s)" % (k, eff.get(k), v))
         if bad:
             return False, ("journald 调优未生效（被其它 drop-in 覆盖？实际值：%s）"
                            % ", ".join(bad))
+        if not changed:
+            return None, ""
         return True, ("已写入 journald 调优并重启（生效值 SyncIntervalSec=30s / "
-                      "SystemMaxFileSize=16M）")
+                      "SystemMaxFileSize=16M / SystemMaxUse=600M）")
     except Exception as e:
         return False, f"journald 调优异常: {e}"
 
@@ -1593,19 +1607,21 @@ def _journald_effective_values() -> dict:
 
 
 def _jheal_ran_this_boot() -> bool:
-    """本 boot 是否已跑过 journald 自愈（结果文件 ts 与开机时刻比较）。
+    """本 boot 是否已跑过 journald 自愈 —— 用 boot_id 比对，不碰时间。
 
-    用 /proc/uptime 反推开机时刻，避免依赖可能跳变的 RTC 时间戳。
-    读不到一律当「没跑过」——宁可多跑一次，不可漏跑。
+    v0.3.1.97 修正（M159）：原实现用 `time.time() - /proc/uptime` 反推开机时刻，
+    而本机**没有 RTC**，开机后 NTP 校正会把墙钟整体跳变 → 结论可能反转成
+    「已跑过」而漏跑自愈。boot_id 由内核每次启动随机生成，与时钟无关。
     """
     try:
-        with open("/proc/uptime", "r", encoding="utf-8") as f:
-            up = float((f.read() or "0").split()[0] or 0)
-        boot_at = time.time() - up
+        with open("/proc/sys/kernel/random/boot_id", "r", encoding="utf-8") as f:
+            cur = (f.read() or "").strip()
+        if not cur:
+            return False
         with open("/opt/radxa_data/teslausb/data/journald_heal_result.json",
                   "r", encoding="utf-8") as f:
             rec = json.load(f)
-        return int(rec.get("ts") or 0) >= int(boot_at) - 5
+        return (rec.get("boot_id") or "") == cur
     except Exception:
         return False
 

@@ -12,8 +12,10 @@ Type=oneshot
 User=root
 Group=root
 WorkingDirectory=/opt/radxa_data/teslausb
-# verify 扫 600MB 归档可能几十秒，留足余量；超时后 systemd 只记失败，不影响开机的其他单元
-TimeoutStartSec=180
+# verify 扫 600MB 归档可能几十秒；最坏路径（verify 120 + 停止/启动 各 25 + rotate 60 +
+# restart 25 + 两次探针 40）约 300s，故给 360s（v0.3.1.97：原 180s 会被提前 kill，
+# 导致「判定与结果文件全丢，下次开机再白跑一次」）。超时只记失败，不阻断开机。
+TimeoutStartSec=360
 ExecStart=/usr/bin/python3 -u /opt/radxa_data/teslausb/journald_heal.py
 # 走普通文件而不是 journal：本单元的职责恰是「journal 可能写不进去」
 StandardOutput=append:/var/log/teslausb-journald-heal.log

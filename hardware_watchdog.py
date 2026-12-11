@@ -132,10 +132,20 @@ TAILSCALE_DROPIN_DST = "/etc/systemd/system/tailscaled.service.d/10-wait-wlan.co
 # 「能读到」只证明内存链路通，不证明落盘（假阳性陷阱）。
 # 处置**只重启 journald，不整机复位** —— 12-04 已证明重启机器不解决、反而制造损坏。
 JOURNALD_PROBE_INTERVAL = 300      # 探针周期（秒）= 5 分钟
-JOURNALD_PROBE_FAIL_LIMIT = 2      # 连续失败几次 → restart journald
-JOURNALD_PROBE_ESCALATE = 4        # 连续失败几次 → 升级告警（置 broken 标记）
+JOURNALD_PROBE_FAIL_LIMIT = 2      # 连续「确认失败」几次 → restart journald
+JOURNALD_PROBE_ESCALATE = 4        # 连续失败几次 → 置 BROKEN，只告警不再重启
+JOURNALD_PROBE_UNKNOWN_LIMIT = 6   # 连续「测不出来」几次 → 告警（但**不动** journald）
+JOURNALD_RESTART_COOLDOWN = 1800   # 两次重启 journald 的最小间隔（30 分钟，防 restart 风暴）
+JOURNALD_BROKEN_NOTIFY = 1800      # BROKEN 状态下重复告警的间隔（30 分钟）
 JOURNALD_PROBE_TAG = "a7z-jprobe"
 JOURNALD_PROBE_STATE_FILE = "/opt/radxa_data/teslausb/data/journald_probe.json"
+# 探针三个子命令的超时（秒）。合计最坏 3+1+3+3=10s，给 16s 硬件窗口留 6s 余量（L1）。
+JOURNALD_PW_TIMEOUT = 3
+JOURNALD_PR_TIMEOUT = 3
+# BROKEN / 恢复 的对外告警走企微直连（不经过 sentry_notify_queue：
+# 那是独立 daemon，兜底组件不能依赖被兜底组件）
+JOURNALD_ALERT_CFG = "/opt/radxa_data/teslausb/config/sentry.json"
+JOURNALD_ALERT_KEY_NAMES = ("wecom_sentry_webhook_key", "wecom_guard_webhook_key")
 
 
 class HardwareWatchdog:
@@ -154,10 +164,17 @@ class HardwareWatchdog:
         self._ts_bad_streak = 0
         self._ts_last_heal = 0.0
         self._ts_cooldown_noticed = False
-        # v0.3.1.96：journald 停写探针（连续失败计数 + 上次探针时刻，monotonic）
-        self._jprobe_fail = 0
-        self._jprobe_last = 0.0
-        self._jprobe_last_ok = 0.0
+        # v0.3.1.96/97：journald 停写探针
+        self._jprobe_fail = 0            # 连续「确认失败」计数
+        self._jprobe_unknown = 0         # 连续「测不出来」计数（不计入 fail）
+        self._jprobe_last = 0.0          # 上次探针时刻（monotonic）
+        self._jprobe_last_ok = 0.0       # 上次成功的墙钟时刻（仅展示）
+        self._jprobe_last_ok_up = 0.0    # 上次成功的开机时长（乘性展示，不受 RTC 跳变影响）
+        self._jprobe_restart_at = 0.0    # 上次 restart journald 的时刻（冷却用）
+        self._jprobe_notify_at = 0.0     # 上次 BROKEN 告警时刻（防重复轰炸）
+        self._journald_metric = {"ok": None, "fail_streak": 0,
+                                 "unknown_streak": 0, "state": "init"}
+        self._wecom_key_cached = None
         self.status = {
             "healthy": True,
             "last_check": None,
@@ -492,101 +509,298 @@ class HardwareWatchdog:
             self._pet_if_active()
 
     # ── journald 静默停写探针（v0.3.1.96 / 方案 J1）──────────────────
-    def probe_journald(self) -> Tuple[bool, Dict]:
+    def probe_journald(self) -> Tuple[str, Dict]:
         """写一条唯一 tag 的日志再读回来，判断 system journal 是否还能写。
 
-        判据（两个都要成立）：
-          1. 本次 nonce 能回读到      → client → journald → entries 链路通
-          2. 回读记录里有 ``_UID=0``  → root 通道（system journal）真的活了
-             12-04 事故特征正是：user journal 正常、只有 `_UID=0` 全丢，
-             所以只看「能读到任意日志」会漏判。
+        返回 ``(state, detail)``，state ∈ ``ok`` / ``failed`` / ``unknown``：
 
-        ``journalctl --sync`` 必须在回读前执行 —— 不加时读到的是 journald
-        **内存视图**，「能读到」只证明内存链路通，不证明能落盘（假阳性陷阱）。
+          · ``ok``      —— 本次 nonce 出现在某条记录里，**且同一条记录** ``_UID=0``
+          · ``failed``  —— 命令成功返回，但 nonce 确实没出现（或出现在非 root 记录）
+          · ``unknown`` —— 命令超时/不存在/异常：**测不出来 ≠ 坏了**（M159）
+
+        v0.3.1.97 修掉的三处判据缺陷：
+          1. 原来把 ``TimeoutExpired`` 也当失败 → 卡 IO 抖动就误计数、误重启 journald；
+          2. 原来用 ``"\\n_UID=0\\n" in out`` 全窗口匹配 → 窗口内任意旧记录有
+             `_UID=0` 就给假绿，nonce 与 `_UID=0` 可能来自不同记录；
+          3. 原来用 ``--since=-3min`` 墙钟窗口 → 本机无 RTC，NTP 校正会让窗口错位。
+             改用 ``-n 200`` 取最近记录，与时钟解耦。
+
+        ``journalctl --sync`` 仍必须在回读前执行 —— 不然读到的是 journald
+        **内存视图**，「能读到」只证明内存链路通，不证明能落盘。
         """
-        detail = {"nonce": None, "found": False, "uid0": False}
+        detail = {"nonce": None, "found": False, "uid0": False, "state": None}
+        nonce = "p%d" % (int(time.time() * 1000) % 10 ** 10)
+        detail["nonce"] = nonce
+
+        def _tri(rc, err, what):
+            if rc == 124:
+                return "unknown", "timeout"
+            if rc == 127:
+                return "unknown", "missing"
+            return None, ""
+
         try:
-            nonce = "p%d" % (int(time.time() * 1000) % 10 ** 10)
-            detail["nonce"] = nonce
             w = subprocess.run(
                 ["systemd-cat", "-t", JOURNALD_PROBE_TAG, "--priority=info",
                  "echo", nonce],
-                capture_output=True, text=True, timeout=3, check=False)
+                capture_output=True, text=True, timeout=JOURNALD_PW_TIMEOUT,
+                check=False)
             if w.returncode != 0:
+                tri, why = _tri(w.returncode, w.stderr, "write")
+                if tri:
+                    detail["state"] = tri
+                    detail["error"] = "write %s" % why
+                    return tri, detail
+                detail["state"] = "failed"
                 detail["error"] = "write rc=%d %s" % (
                     w.returncode, (w.stderr or "").strip()[:120])
-                return False, detail
+                return "failed", detail
 
             time.sleep(1)
-            subprocess.run(["journalctl", "--sync"],
-                           capture_output=True, text=True, timeout=4, check=False)
-            r = subprocess.run(
-                ["journalctl", "-t", JOURNALD_PROBE_TAG,
-                 "--since=-3min", "-o", "export", "--no-pager"],
-                capture_output=True, text=True, timeout=4, check=False)
-            out = r.stdout or ""
-            detail["found"] = nonce in out
-            detail["uid0"] = "\n_UID=0\n" in ("\n" + out)
-            return (detail["found"] and detail["uid0"]), detail
+            try:
+                subprocess.run(["journalctl", "--sync"],
+                               capture_output=True, text=True,
+                               timeout=JOURNALD_PR_TIMEOUT, check=False)
+            except subprocess.TimeoutExpired:
+                pass   # sync 超时只影响落盘时机，不改变下面回读的结论
+
+            try:
+                r = subprocess.run(
+                    ["journalctl", "-t", JOURNALD_PROBE_TAG, "-n", "200",
+                     "-o", "export", "--no-pager"],
+                    capture_output=True, text=True, timeout=JOURNALD_PR_TIMEOUT,
+                    check=False)
+            except subprocess.TimeoutExpired:
+                detail["state"] = "unknown"
+                detail["error"] = "read timeout"
+                return "unknown", detail
+
+            if r.returncode in (124, 127) or r.returncode not in (0, 1):
+                detail["state"] = "unknown"
+                detail["error"] = "read rc=%d" % r.returncode
+                return "unknown", detail
+
+            hits = [rec for rec in self._parse_export(r.stdout or "")
+                    if nonce in (rec.get("MESSAGE") or "")]
+            detail["found"] = bool(hits)
+            detail["uid0"] = any((rec.get("_UID") or rec.get("OBJECT_UID")) == "0"
+                                 for rec in hits)
+            if not hits:
+                detail["state"] = "failed"
+                return "failed", detail
+            detail["state"] = "ok" if detail["uid0"] else "failed"
+            return detail["state"], detail
         except Exception as e:
+            detail["state"] = "unknown"
             detail["error"] = "%s: %s" % (type(e).__name__, e)
-            return False, detail
+            return "unknown", detail
+
+    @staticmethod
+    def _parse_export(text: str) -> List[Dict]:
+        """把 ``journalctl -o export`` 切成记录列表。
+
+        记录之间以空行分隔；没有 ``=`` 的行是多行字段的续行，拼回上一个键
+        （否则续行会被误当成新记录，字段配对就错了）。
+        """
+        records, cur, last_key = [], {}, None
+        for line in (text or "").splitlines():
+            if not line.strip():
+                if cur:
+                    records.append(cur)
+                    cur, last_key = {}, None
+                continue
+            if "=" in line:
+                k, v = line.split("=", 1)
+                cur[k] = v
+                last_key = k
+            elif last_key:
+                cur[last_key] = cur[last_key] + "\n" + line
+        if cur:
+            records.append(cur)
+        return records
 
     def check_journald_if_needed(self) -> None:
-        """按周期跑 journald 探针；失败达阈值 → **只重启 journald**。
+        """按周期跑 journald 探针；**确认失败**才重启 journald，且带冷却与熔断。
 
-        绝不整机复位：12-04 已证明「重启机器不解决 journal（句柄是进程状态），
-        反而在复位瞬间再制造一次文件损坏」。
+        三条硬约束（v0.3.1.97 / M159）：
+          1. **绝不整机复位**：句柄是进程状态，重启机器不解决，反而在复位瞬间
+             再制造一次文件损坏（12-04 的损坏正是这么来的）。
+          2. **restart 前后必须各喂一次狗**：`systemctl restart` 在 journald 卡死
+             场景下可能挂满超时（原实现 25s > 16s 硬件窗口），不喂狗会让
+             「修复动作」变成整机复位 —— 恰好是本函数要防的失败模式。
+             改用 `--no-block`（提交即返回），超时压到 10s。
+          3. **测不出来不动手**：``unknown`` 只累计 unknown 计数并告警，
+             不计入 fail_streak、不重启。把测量失败当故障会引发无谓重启。
         """
         now = time.monotonic()
         if self._jprobe_last and (now - self._jprobe_last) < JOURNALD_PROBE_INTERVAL:
             return
         self._jprobe_last = now
 
-        # 探针含 3 个子进程（最坏约 11s），前后各喂一次狗，
-        # 避免「日志系统卡住」自己撑爆 16s 硬件窗口 → 整机复位（很讽刺的失败模式）
         self._pet_if_active()
         try:
-            ok, detail = self.probe_journald()
+            state, detail = self.probe_journald()
         finally:
             self._pet_if_active()
-        if ok:
-            if self._jprobe_fail:
-                logger.info("journald 探针恢复（此前连续失败 %d 次）",
-                            self._jprobe_fail)
+
+        if state == "ok":
+            recovered = self._jprobe_fail
             self._jprobe_fail = 0
+            self._jprobe_unknown = 0
             self._jprobe_last_ok = time.time()
-            self.status.setdefault("metrics", {})["journald"] = {
-                "ok": True, "fail_streak": 0}
-            self._save_journald_probe_state(True, detail, "")
+            up = self._uptime_seconds()
+            self._jprobe_last_ok_up = up if up else 0.0
+            if recovered or self._journald_metric.get("state") in ("broken", "failed"):
+                logger.info("journald 探针恢复（此前连续失败 %d 次）", recovered)
+                self._notify_wecom("【A7Z】journald 已恢复可写（此前连续失败 %d 次）"
+                                   % recovered)
+            self._journald_metric = {"ok": True, "fail_streak": 0,
+                                     "unknown_streak": 0, "state": "ok"}
+            self._save_journald_probe_state("ok", detail, "")
             return
 
+        if state == "unknown":
+            self._jprobe_unknown += 1
+            logger.warning("journald 探针测不出来（连续 %d 次）: %s —— 不动 journald",
+                           self._jprobe_unknown, detail.get("error") or "")
+            if self._jprobe_unknown >= JOURNALD_PROBE_UNKNOWN_LIMIT:
+                if now - self._jprobe_notify_at >= JOURNALD_BROKEN_NOTIFY:
+                    self._jprobe_notify_at = now
+                    self._notify_wecom(
+                        "【A7Z】journald 探针连续 %d 次测不出来（非确认故障，"
+                        "未做处置）：%s" % (self._jprobe_unknown,
+                                            detail.get("error") or ""))
+            self._journald_metric = {"ok": None, "fail_streak": self._jprobe_fail,
+                                     "unknown_streak": self._jprobe_unknown,
+                                     "state": "unknown"}
+            self._save_journald_probe_state("unknown", detail, "")
+            return
+
+        # state == "failed"
+        self._jprobe_unknown = 0
         self._jprobe_fail += 1
         logger.warning("journald 探针失败（连续 %d 次）: %s",
                        self._jprobe_fail, detail.get("error") or detail)
         action = ""
-        if self._jprobe_fail >= JOURNALD_PROBE_FAIL_LIMIT:
+        broken = self._jprobe_fail >= JOURNALD_PROBE_ESCALATE
+
+        if broken:
+            # 熔断：确认重启无效后只告警，不再每轮重启（防 restart 风暴）
+            action = "BROKEN(no more restart)"
+            if now - self._jprobe_notify_at >= JOURNALD_BROKEN_NOTIFY:
+                self._jprobe_notify_at = now
+                self._notify_wecom(
+                    "【A7Z】journald 连续 %d 次写不进去且重启无效，已熔断（不再自动"
+                    "重启）。请人工介入：journalctl --verify / "
+                    "systemctl status systemd-journald" % self._jprobe_fail)
+                logger.critical("journald 连续失败 %d 次且重启无效 → BROKEN 熔断",
+                                self._jprobe_fail)
+        elif self._jprobe_fail >= JOURNALD_PROBE_FAIL_LIMIT:
+            if now - self._jprobe_restart_at < JOURNALD_RESTART_COOLDOWN:
+                action = "restart_cooldown(%.0fs)" % (
+                    JOURNALD_RESTART_COOLDOWN - (now - self._jprobe_restart_at))
+                logger.warning("journald 仍写不进去，但处于重启冷却期，跳过（%s）",
+                               action)
+            else:
+                action = self._restart_journald_safely()
+                self._jprobe_restart_at = now
+                # 重启后不等 5 分钟：清零间隔让下一轮立刻复探（L3）
+                self._jprobe_last = 0.0
+                self._notify_wecom(
+                    "【A7Z】journald 连续 %d 次写不进去，已重启 journald（%s）"
+                    % (self._jprobe_fail, action))
+
+        self._journald_metric = {"ok": False, "fail_streak": self._jprobe_fail,
+                                 "unknown_streak": self._jprobe_unknown,
+                                 "state": "broken" if broken else "failed",
+                                 "detail": {k: detail.get(k) for k in
+                                            ("nonce", "found", "uid0", "error")}}
+        self._save_journald_probe_state(
+            "broken" if broken else "failed", detail, action)
+
+    def _restart_journald_safely(self) -> str:
+        """重启 journald —— 前后各喂一次狗，`--no-block` 提交即返回。
+
+        `systemctl restart` 在 journald 卡死时会挂住等 job 完成；不喂狗地等
+        超过 16s 就是整机复位。`--no-block` 只提交 job，正常 <1s 返回。
+        """
+        self._pet_if_active()
+        try:
+            r = subprocess.run(["systemctl", "restart", "--no-block",
+                                "systemd-journald"],
+                               capture_output=True, text=True, timeout=10,
+                               check=False)
+            rc = r.returncode
+            err = (r.stderr or "").strip()[:120]
+        except Exception as e:
+            rc, err = -1, "%s: %s" % (type(e).__name__, e)
+        finally:
+            self._pet_if_active()
+        if rc == 0:
+            logger.warning("已提交 restart systemd-journald（--no-block）")
+            return "restart_journald:submitted"
+        logger.error("提交 restart systemd-journald 失败 rc=%s: %s", rc, err)
+        return "restart_journald:rc=%s %s" % (rc, err)
+
+    def _wecom_key(self) -> str:
+        """读企微 webhook key（缓存）。读不到返回空串。
+
+        为什么不复用 ``sentry_notify_queue``：那是独立 daemon，
+        兜底组件依赖被兜底组件 = 一个挂了另一个也挂。
+        """
+        if self._wecom_key_cached is not None:
+            return self._wecom_key_cached
+        key = ""
+        try:
+            cfg = {}
+            if os.path.isfile(JOURNALD_ALERT_CFG):
+                with open(JOURNALD_ALERT_CFG, "r", encoding="utf-8") as f:
+                    cfg = json.load(f) or {}
+            for name in JOURNALD_ALERT_KEY_NAMES:
+                if cfg.get(name):
+                    key = str(cfg[name]).strip()
+                    break
+        except Exception as e:
+            logger.warning("读取企微 key 失败（不阻断探针）: %s", e)
+        self._wecom_key_cached = key
+        return key
+
+    def _notify_wecom(self, text: str) -> None:
+        """最外层告警：journal 本身可能已不可信，必须走带外通道。
+
+        只用标准库直连 webhook，5s 超时，前后喂狗，任何失败只记日志。
+        """
+        key = self._wecom_key()
+        if not key:
+            logger.warning("未配置企微 webhook key，告警仅落状态文件: %s", text[:80])
+            return
+        try:
+            import urllib.request
+            payload = json.dumps(
+                {"msgtype": "text", "text": {"content": text}},
+                ensure_ascii=False).encode("utf-8")
+            req = urllib.request.Request(
+                "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=" + key,
+                data=payload, headers={"Content-Type": "application/json"})
+            self._pet_if_active()
             try:
-                r = subprocess.run(["systemctl", "restart", "systemd-journald"],
-                                   capture_output=True, text=True, timeout=25,
-                                   check=False)
-                action = "restart_journald rc=%d" % r.returncode
-                logger.warning("journald 连续失败 %d 次 → 已提交 restart "
-                               "systemd-journald（rc=%d）", self._jprobe_fail, r.returncode)
-            except Exception as e:
-                action = "restart_error: %s" % e
-                logger.error("重启 systemd-journald 失败: %s", e)
-            if self._jprobe_fail >= JOURNALD_PROBE_ESCALATE:
-                action += " | BROKEN"
-                logger.critical(
-                    "journald 连续失败 %d 次且重启无效，标记 broken（需人工介入，"
-                    "不再依赖 journal 取证）", self._jprobe_fail)
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    r.read(256)
+            finally:
+                self._pet_if_active()
+        except Exception as e:
+            logger.warning("企微告警投递失败（不影响探针）: %s", e)
 
-        self.status.setdefault("metrics", {})["journald"] = {
-            "ok": False, "fail_streak": self._jprobe_fail, "detail": detail}
-        self._save_journald_probe_state(False, detail, action)
+    @staticmethod
+    def _uptime_seconds() -> float:
+        """开机时长（秒）。本机无 RTC，任何「经过多久」都该用它而不是墙钟差值。"""
+        try:
+            with open("/proc/uptime", "r", encoding="utf-8") as f:
+                return float((f.read() or "0").split()[0] or 0)
+        except (OSError, ValueError):
+            return 0.0
 
-    def _save_journald_probe_state(self, ok: bool, detail: Dict,
+    def _save_journald_probe_state(self, state: str, detail: Dict,
                                    action: str) -> None:
         """探针结果落持久文件 —— journal 已不可信，不能只写日志。原子写。"""
         try:
@@ -595,9 +809,13 @@ class HardwareWatchdog:
             rec = {
                 "ts": int(time.time()),
                 "ts_human": time.strftime("%Y-%m-%d %H:%M:%S"),
-                "ok": ok,
+                "state": state,
+                "ok": state == "ok",
                 "fail_streak": self._jprobe_fail,
+                "unknown_streak": self._jprobe_unknown,
                 "last_ok_ts": int(self._jprobe_last_ok) if self._jprobe_last_ok else 0,
+                "last_ok_uptime_s": round(self._jprobe_last_ok_up, 1),
+                "uptime_s": round(self._uptime_seconds(), 1),
                 "action": action,
                 "detail": detail,
             }
@@ -943,6 +1161,20 @@ class HardwareWatchdog:
         self.status["metrics"]["web_service"] = web_ok
         if not web_ok:
             self.status["issues"].append("Web 服务无响应")
+
+        # 8. journald 探针结果（v0.3.1.97 / M159）
+        # 探针在 run_health_check **之后**跑，若它直接写 self.status，会被下一轮
+        # 的 `self.status = {...}` 重建覆盖 → 永远不落盘、前端永远看不到（真缺陷）。
+        # 改为由探针写 self._journald_metric，这里每轮注入。
+        self.status["metrics"]["journald"] = self._journald_metric
+        if (self._journald_metric.get("state") or "") == "broken":
+            # 只记 issue，不改 healthy —— 触发整机复位恰好是本模块要防的事
+            self.status["issues"].append(
+                "journald 写不进去且重启无效（已熔断，日志取证不可信）")
+        elif (self._journald_metric.get("state") or "") == "unknown" and \
+                self._jprobe_unknown >= JOURNALD_PROBE_UNKNOWN_LIMIT:
+            self.status["issues"].append(
+                "journald 探针连续 %d 次测不出来（非确认故障）" % self._jprobe_unknown)
 
         # 保存状态
         self._save_status()
