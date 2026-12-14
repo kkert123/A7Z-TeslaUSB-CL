@@ -242,8 +242,13 @@ if __name__ == '__main__':
                 else:
                     app.logger.warning(f"升级成功通知发送失败，保留标记待下次启动重试: v{_ver}")
             else:
-                notifier.send_text(get_push_template('boot'))
-                app.logger.info("开机通知已发送")
+                # M169（2026-12-13）：必须看返回值。原实现无条件记「开机通知已发送」，
+                # 与实际是否送达无关——排查「重启后为什么没收到推送」时，这行日志
+                # 会直接把人带偏（M101 同款「无条件报成功」）。
+                if notifier.send_text(get_push_template('boot')):
+                    app.logger.info("开机通知已发送")
+                else:
+                    app.logger.warning("开机通知发送失败（10/30/60 退避已用尽），本条未送达")
         except Exception as e:
             app.logger.warning(f"开机通知发送失败: {e}")
 

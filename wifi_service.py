@@ -13,6 +13,7 @@ import re
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime
 from ipaddress import ip_address, IPv4Address, IPv6Address
@@ -2588,6 +2589,20 @@ CONNECT_WAIT_SEC = 2           # 连接等待间隔（秒）
 CONNECTIVITY_TARGETS = ["12.127.12.8", "12.127.12.245", "baidu.com"]
 MAX_CONNECT_RETRIES = 3        # 单次切换重试次数
 
+# ── 切换后「活体验证」+ 失败记忆（v0.3.1.101 / M170，2026-12-14 实测）────────
+# 现象：`nmcli connect` 返回 0 只代表「关联成功」，不代表「能出网」。17:22:17 切到
+# 家庭 WiFi C12345 记「切换成功」，8 分钟后自己断开、期间 13 条连接超时 —— 白折腾
+# 一次断网，还触发看门狗一条「网络已恢复」推送。所以：切过去必须验外网，不通就回滚，
+# 并把这个 SSID 记进 TTL 记忆，冷却期内不再拿它当目标。
+SWITCH_VERIFY_WINDOW_SEC = 8     # 切换后活体验证总时限（_check_connectivity 自带 6s 上限）
+SWITCH_VERIFY_TRIES = 2          # 最多验证轮数（受总时限约束）
+BAD_SSID_FILE = "/var/run/wifi-ssid-fail.json"   # tmpfs：重启即清，不需要持久
+BAD_SSID_TTL_SEC = 1800          # 失败记忆 30 分钟（M170：用户定的"冷静 30 分钟"）
+BAD_SSID_MAX = 8                 # 最多记 8 条 —— 防全家网络被拉黑后设备无处可连
+DRIVING_SPEED_KMH = 3            # 行驶判定阈值（与 hardware_watchdog._vehicle_driving 同口径）
+GUARD_STATUS_FILE_WIFI = "/opt/radxa_data/teslausb/data/guard_status.json"
+REASON_LOG_WINDOW_SEC = 60       # 同一 reason+ssid 60s 内只打一条（防刷屏，M160）
+
 
 def _load_priority_config() -> dict:
     """加载 WiFi 优先级配置，优先读 JSON 文件，fallback 默认值"""
@@ -2611,6 +2626,8 @@ class WifiSmartSwitch:
     """
 
     _stream_handler_attached = False
+    # M170：reason 日志去重（(code, ssid) → 上次打印时刻）。类属性，跨实例共用。
+    _reason_last = {}
 
     def __init__(self, log_to_file: bool = True):
         self.priority = self._load_nm_priorities() or _load_priority_config()
@@ -2825,8 +2842,16 @@ class WifiSmartSwitch:
 
     # ── 扫描 ──
 
-    def _scan_available(self) -> list:
-        """扫描可用 WiFi，仅返回优先级列表中的网络，按优先级降序排列"""
+    def _scan_available(self) -> tuple:
+        """扫描可用 WiFi，仅返回优先级列表中的网络，按优先级降序排列。
+
+        v0.3.1.101 / M170：改为返回 `(results, diag)`。此前「扫描里没有」与
+        「扫到了但优先级为 0 被过滤」都表现为空列表，日志只能打一句
+        「白名单网络均不可见」—— 2026-12-14 实测同一时刻 `nmcli` 明明看得见
+        C12345(97%)/189-AP(67%)，却 54 次判「不可见」，无法定位是哪一种。
+        diag 里分别留下 seen（扫到的全部 SSID）/ prio_zero / low_signal。
+        """
+        diag = {"seen": [], "prio_zero": [], "low_signal": [], "error": ""}
         try:
             # 触发扫描
             r_scan = subprocess.run(
@@ -2834,6 +2859,7 @@ class WifiSmartSwitch:
                 capture_output=True, text=True, timeout=8,
             )
             if r_scan.returncode != 0:
+                diag["error"] = "rescan rc=%d" % r_scan.returncode
                 self.log.debug("rescan 失败 (可能无 sudo 免密): %s",
                                r_scan.stderr.strip()[:120])
             time.sleep(1)
@@ -2843,7 +2869,8 @@ class WifiSmartSwitch:
                 capture_output=True, text=True, timeout=10,
             )
             if r.returncode != 0:
-                return []
+                diag["error"] = "list rc=%d" % r.returncode
+                return [], diag
 
             results: list = []
             seen: set = set()
@@ -2858,6 +2885,7 @@ class WifiSmartSwitch:
                 if not ssid or ssid in seen:
                     continue
                 seen.add(ssid)
+                diag["seen"].append(ssid)
 
                 try:
                     signal = int(signal_str)
@@ -2866,13 +2894,19 @@ class WifiSmartSwitch:
 
                 prio = self.get_priority(ssid)
                 if prio > 0:
+                    if signal < SIGNAL_THRESHOLD_DBM:
+                        diag["low_signal"].append("%s=%d" % (ssid, signal))
                     results.append({"ssid": ssid, "signal": signal, "priority": prio})
+                else:
+                    # 扫到了却没进优先级表 → 被过滤（**不是**"不可见"）
+                    diag["prio_zero"].append("%s=%d" % (ssid, signal))
 
             # 先按优先级降序，再按信号降序
             results.sort(key=lambda x: (-x["priority"], -x["signal"]))
-            return results
-        except Exception:
-            return []
+            return results, diag
+        except Exception as e:                       # noqa: BLE001
+            diag["error"] = str(e)[:120]
+            return [], diag
 
     # ── 切换 ──
 
@@ -2895,14 +2929,22 @@ class WifiSmartSwitch:
         except Exception:
             pass
 
-    def _switch_to(self, ssid: str, force: bool = False) -> bool:
-        """切换到指定 WiFi（优先 5GHz），返回是否成功。
+    def _switch_to(self, ssid: str, force: bool = False,
+                   verify: bool = True, retries: int = MAX_CONNECT_RETRIES) -> bool:
+        """切换到指定 WiFi（优先 5GHz），返回是否**真正可用**。
 
         v0.3.1.60（10-03 R2）：force=True 供「断网恢复」路径（full_check 的重连
         分支）使用 —— 此时设备已无上行网络，切换冷却（本意防「两个网络间来回
         抖动切换」）不该否决唯一可连网络，否则会把「能救」误判成「所有网络均
         无法连接」→ 凭空多开一次 AP。前台「切到更优网络」仍走默认 force=False，
         保持 300s 冷却防抖。
+
+        v0.3.1.101 / M170：新增活体验证。`nmcli device wifi connect` 返回 0 只代表
+        「关联成功」，不代表「能出网」—— 2026-12-14 17:22:17 切到家庭 WiFi C12345
+        记「切换成功」，8 分钟后自己断开、期间 13 条连接超时，等于白断一次网并触发
+        看门狗一条恢复推送。`verify=True` 时切换后必须过 `_check_connectivity()`，
+        不通则回滚到切换前那个 SSID 并写入失败记忆（TTL 30 分钟）。
+        `verify=False` **仅供回滚自身**使用，禁止递归验证。
         """
         if not self._can_switch():
             if not force:
@@ -2910,6 +2952,9 @@ class WifiSmartSwitch:
                 return False
             # 恢复路径强制切换：打印以留取证（区分「冷却否决」vs「强制绕过」）
             self.log.info("恢复路径强制切换（绕过切换冷却）: %s", ssid)
+
+        # 先记下"切之前是谁"，供验证失败时回滚（只取一次，下面复用）
+        prev_ssid = self._get_current_ssid()
 
         # 5GHz 优先：扫描同名 SSID 的最佳 BSSID
         best_bssid = _pick_best_bssid(ssid)
@@ -2921,8 +2966,7 @@ class WifiSmartSwitch:
         # 🔧 检查是否已连接目标 SSID，避免不必要的断连
         # 原代码误用未定义的 get_current_wifi_ssid()，会抛 NameError 导致整个
         # 重连链路崩溃（这正是"断网后无法自动重连"的直接根因）。
-        current_ssid = self._get_current_ssid()
-        if current_ssid and current_ssid == ssid:
+        if prev_ssid and prev_ssid == ssid:
             # 已关联到目标 SSID，但若连通性仍异常（典型场景：车机热点网段变更后，
             # wlan0 仍在 L2 关联，却持有旧子网的 IP/默认路由，L3 不通），
             # 直接跳过会导致 DHCP 租约与默认路由永不刷新 → 永远无法真正恢复联网。
@@ -2944,7 +2988,7 @@ class WifiSmartSwitch:
         time.sleep(CONNECT_WAIT_SEC)
 
         # 尝试连接，最多 3 次
-        for attempt in range(1, MAX_CONNECT_RETRIES + 1):
+        for attempt in range(1, max(1, int(retries)) + 1):
             try:
                 cmd = ["sudo", "-n", "nmcli", "device", "wifi", "connect", ssid]
                 if best_bssid:
@@ -2953,16 +2997,177 @@ class WifiSmartSwitch:
                     cmd, capture_output=True, text=True, timeout=20,
                 )
                 if r.returncode == 0:
-                    self.log.info("切换成功: %s", ssid)
+                    if verify and not self._verify_after_switch(ssid):
+                        self._remember_bad_ssid(ssid)
+                        self.log.warning(
+                            "切换后无外网: %s（关联成功但验证失败，attempt=%d）→ 记失败记忆 %ds",
+                            ssid, attempt, BAD_SSID_TTL_SEC)
+                        if prev_ssid and prev_ssid != ssid:
+                            self.log.warning("回滚到切换前网络: %s", prev_ssid)
+                            if self._switch_to(prev_ssid, force=True, verify=False, retries=1):
+                                self._record_reason("rollback", ssid=ssid, back=prev_ssid)
+                                return False
+                        # 回滚失败/无路可退：交给调用方继续走既有恢复链（AP fallback 等），
+                        # 这里**不能**假装成功，否则"无外网"会被当成"已恢复"。
+                        self._record_reason("rollback_failed", ssid=ssid,
+                                            prev=prev_ssid or "-")
+                        return False
+                    self.log.info("切换成功: %s（%s）", ssid,
+                                  "已验证外网" if verify else "未验证/回滚路径")
+                    if verify:
+                        self._clear_bad_ssid(ssid)   # 真通了就撤销黑名单，不等 TTL
                     self._save_switch_time()
                     return True
             except Exception:
                 pass
-            if attempt < MAX_CONNECT_RETRIES:
+            if attempt < max(1, int(retries)):
                 time.sleep(CONNECT_WAIT_SEC)
 
         self.log.info("切换失败: %s", ssid)
         return False
+
+    # ── 活体验证 / 失败记忆 / 车态闸（v0.3.1.101 / M170）────────────
+
+    def _verify_after_switch(self, ssid: str) -> bool:
+        """切换后验证「能出网」，总时长受 SWITCH_VERIFY_WINDOW_SEC 约束。
+
+        每轮复用 `_check_connectivity()`（内部 3 目标并行 ping，自带 ~6s 上限），
+        所以最长约 2 轮 × 6s，且第二轮仅在还剩时间时才跑。单次调用方是 oneshot
+        timer（`wifi-full-check.service`，TimeoutStartSec=180），不能无限等。
+
+        先等 `wlan0` 拿到 IPv4（关联后 DHCP 通常 1~3s）：不等就 ping，会把
+        「DHCP 还没回来」误判成「这个网没外网」→ 把好网拉黑并回滚（自伤）。
+        """
+        # 等关联 + DHCP：用满整个验证窗口（500ms 一轮）。AIC8800 上 WPA2 握手后
+        # DHCP 常见 2~6s，原来只等 4s，会把"还没拿到 IP"误判成"这个网没外网"
+        # → 把本来能用的网拉黑 30 分钟并回滚（交叉审查实测复现：6s 拿到 IP 的好网
+        # 在 5.0s 被判死）。
+        deadline = time.time() + SWITCH_VERIFY_WINDOW_SEC
+        while time.time() < deadline:
+            if self._wifi_associated():
+                break
+            time.sleep(0.5)
+        for i in range(SWITCH_VERIFY_TRIES):
+            if self._check_connectivity():
+                return True
+            if i + 1 < SWITCH_VERIFY_TRIES and time.time() < deadline:
+                time.sleep(1)
+        self._record_reason("verify_fail", ssid=ssid)
+        return False
+
+    def _bad_ssids(self) -> dict:
+        """读失败记忆 `{ssid: 失败时刻}`，自动丢弃过期项。
+
+        文件损坏/不可读一律按空处理（最坏是多试一次，**不能**反过来把设备卡死）。
+        """
+        try:
+            with open(BAD_SSID_FILE, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+        except FileNotFoundError:
+            return {}
+        except Exception as e:                       # noqa: BLE001
+            self.log.warning("失败记忆不可解析（按空处理）: %s", e)
+            return {}
+        if not isinstance(raw, dict):
+            return {}
+        now = time.time()
+        out = {}
+        for k, v in raw.items():
+            if isinstance(v, (int, float)) and now - float(v) < BAD_SSID_TTL_SEC:
+                out[str(k)] = float(v)
+        return out
+
+    def _remember_bad_ssid(self, ssid: str) -> None:
+        """写入失败记忆（原子写 + 条数上限 + TTL）。"""
+        data = self._bad_ssids()
+        data[ssid] = time.time()
+        if len(data) > BAD_SSID_MAX:
+            data = dict(sorted(data.items(), key=lambda kv: kv[1])[-BAD_SSID_MAX:])
+        d = os.path.dirname(BAD_SSID_FILE) or "/var/run"
+        try:
+            os.makedirs(d, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(prefix=".badssid-", dir=d)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump(data, f)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp, BAD_SSID_FILE)
+            except Exception:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+        except Exception as e:                       # noqa: BLE001
+            # 写不进去不影响本次回滚，只影响"下次别再试它"
+            self.log.warning("失败记忆写入失败（不阻止切换）: %s", e)
+
+    def _clear_bad_ssid(self, ssid: str) -> None:
+        """切换验证通过 → 撤销该 SSID 的失败记忆（一次误判不必等满 30 分钟）。"""
+        if not os.path.exists(BAD_SSID_FILE):
+            return
+        data = self._bad_ssids()
+        if data.pop(ssid, None) is None:
+            return
+        d = os.path.dirname(BAD_SSID_FILE) or "/var/run"
+        try:
+            fd, tmp = tempfile.mkstemp(prefix=".badssid-", dir=d)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump(data, f)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp, BAD_SSID_FILE)
+            except Exception:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+        except Exception as e:                       # noqa: BLE001
+            self.log.warning("失败记忆撤销失败（不影响本次切换）: %s", e)
+
+    def _vehicle_driving(self) -> tuple:
+        """车在行驶？返回 (是否行驶, 说明)。
+
+        行驶中禁止**主动**切换 WiFi（导航/哨兵会因切网反复断）；但"已经断网"的
+        恢复路径不拦（此时没有可用连接可破坏）。判据与 hardware_watchdog 同口径：
+        guard 快照 mtime 与 age_s 双校验，任一过期即视为车态未知（放行/不拦）。
+        """
+        try:
+            if time.time() - os.path.getmtime(GUARD_STATUS_FILE_WIFI) > 600:
+                return False, "guard 快照过期（mtime），车态未知"
+            with open(GUARD_STATUS_FILE_WIFI, "r", encoding="utf-8") as f:
+                snap = json.load(f)
+        except FileNotFoundError:
+            return False, "guard 快照不存在，车态未知"
+        except Exception as e:                       # noqa: BLE001
+            return False, "guard 快照不可读（%s），车态未知" % str(e)[:60]
+        v = snap.get("vehicle") if isinstance(snap.get("vehicle"), dict) else {}
+        age = v.get("age_s")
+        if not isinstance(age, (int, float)) or age > 600:
+            return False, "guard 车态过期（age_s=%s），车态未知" % age
+        if str(v.get("state") or "").strip().lower() == "driving":
+            return True, "车在行驶（state=driving）"
+        sp = v.get("speed")
+        if isinstance(sp, (int, float)) and sp > DRIVING_SPEED_KMH:
+            return True, "车在行驶（speed=%s）" % sp
+        return False, ""
+
+    def _record_reason(self, code: str, **kv) -> None:
+        """统一 reason 日志（`reason=<code> k=v`），60s 内同码同 SSID 只打一条。
+
+        M160 教训：这些日志在 2min/5min 的 timer 里高频出现，不加去重会刷屏。
+        """
+        key = (code, str(kv.get("ssid", "")))
+        now = time.time()
+        last = WifiSmartSwitch._reason_last.get(key, 0)
+        if now - last < REASON_LOG_WINDOW_SEC:
+            return
+        WifiSmartSwitch._reason_last[key] = now
+        extra = " ".join("%s=%s" % (k, v) for k, v in kv.items() if v not in (None, ""))
+        self.log.info("reason=%s%s", code, (" " + extra) if extra else "")
 
     # ── 快速检测 ──
 
@@ -3227,8 +3432,18 @@ class WifiSmartSwitch:
         if is_connected:
             self.log.info("当前连接: %s (优先级: %d)", cur_ssid or "未知", cur_priority)
 
-            # 扫描可用 WiFi
-            available = self._scan_available()
+            # M170（用户定策）：行驶中禁止**主动**切换 —— 导航/哨兵会因切网反复断。
+            # 只拦"当前已能上网"的主动优化；真断网时下面的恢复路径不受影响。
+            driving, drive_why = self._vehicle_driving()
+            if driving:
+                self.log.info("车在行驶，跳过主动切换（reason=driving）: %s", drive_why)
+                self._record_reason("driving", ssid=cur_ssid or "-")
+                self.log.info("完整检测完成")
+                return
+
+            # 扫描可用 WiFi（M170：带 diag ——「扫描里没有」与「被优先级过滤」必须能分开）
+            available, diag = self._scan_available()
+            bad = self._bad_ssids()
             for net in available:
                 if at_home and net["ssid"] not in home_allowed:
                     self.log.info("在家，跳过非家庭网络: %s", net["ssid"])
@@ -3237,71 +3452,118 @@ class WifiSmartSwitch:
                 signal = net["signal"]
                 net_priority = net["priority"]
 
+                if ssid in bad:
+                    # M170：验证失败过的网络，TTL 内不再当选目标（冷静期）
+                    self._record_reason("bad_ssid", ssid=ssid,
+                                        age=int(time.time() - bad[ssid]))
+                    continue
+
                 if net_priority > cur_priority and signal >= SIGNAL_THRESHOLD_DBM:
                     self.log.info(
                         "发现更优网络: %s (优先级: %d, 信号: %d%%)",
                         ssid, net_priority, signal,
                     )
                     if self._switch_to(ssid):
-                        return  # 切换成功，退出
+                        return  # 切换成功（且已验外网），退出
 
             if at_home and cur_ssid not in home_allowed:
                 # 在家但连着非白名单网络 → 切到白名单内最优可见网络。
                 # 白名单身份优先于页面优先级数值（YL=600 > C12345=500，
                 # 但在家时 YL 无外网必须让位）；页面优先级仅用于白名单内部排序。
                 allowed_nets = [n for n in available
-                                if n["ssid"] in home_allowed and n["signal"] >= SIGNAL_THRESHOLD_DBM]
+                                if n["ssid"] in home_allowed
+                                and n["signal"] >= SIGNAL_THRESHOLD_DBM
+                                and n["ssid"] not in bad]
                 if allowed_nets:
                     best = allowed_nets[0]  # _scan_available 已按 (-优先级, -信号) 排序
                     self.log.info("在家纠正: 非白名单 %s → 白名单最优 %s (优先级 %d)",
                                   cur_ssid, best["ssid"], best["priority"])
                     if self._switch_to(best["ssid"]):
                         return
+                    # 被活体验证否决（已回滚 + 已记失败记忆）→ 本轮不再折腾，下轮自动跳过它
+                    self._record_reason("correct_rejected", ssid=best["ssid"])
                 else:
-                    self.log.info("在家但白名单网络均不可见，保持当前连接: %s（下轮再试）", cur_ssid)
+                    # M170 / M69 收口：白名单不可用或不可信时**只豁免「保持现状」**，
+                    # 不再像旧实现那样静默回落到全表（2026-12-14 17:32 就是这样在
+                    # 「在家」状态下切到非白名单热点的）。当前网络若也不通，才允许全表重连。
+                    self.log.warning(
+                        "M69 豁免：白名单均不可用/不可信（reason=m69_exempt），保持当前连接 %s"
+                        "（扫到网络 %d 个，其中白名单可见 %d 个，优先级被过滤 %d 个，"
+                        "信号不足 %d 个，失败记忆 %d 个%s）",
+                        cur_ssid, len(diag["seen"]),
+                        len([s for s in diag["seen"] if s in home_allowed]),
+                        len(diag["prio_zero"]), len(diag["low_signal"]), len(bad),
+                        ("，扫描异常: " + diag["error"]) if diag["error"] else "")
+                    self._record_reason("m69_exempt", ssid=cur_ssid or "-",
+                                        seen=len(diag["seen"]),
+                                        prio0=len(diag["prio_zero"]),
+                                        low=len(diag["low_signal"]))
+                    # 不在「当前已连上」的分支里新开「回落全表」的口子（交叉审查指出：
+                    # 旧实现这段本来就只保持现状，17:32 那次回落来自「已断开」分支）。
+                    # 当前网络若真的不通，下一轮 `is_connected` 自会为 False → 走正常
+                    # 恢复链；用一次 6s 探测的瞬时结果去改道，风险大于收益。
+                    self.log.info("完整检测完成")
+                    return
             else:
-                self.log.info("未找到更优网络")
                 self.log.info("未找到更优网络")
 
         else:
             self.log.info("网络连接异常，尝试重连...")
-
-            available = self._scan_available()
-            reconnected = False
-
-            # M69: 在家时重连只尝试白名单网络
-            if at_home:
-                allowed = [n for n in available if n["ssid"] in home_allowed]
-                if allowed:
-                    available = allowed
-                else:
-                    self.log.info("在家但白名单网络不可见，保持完整重连流程")
-            for net in available:
-                ssid = net["ssid"]
-                signal = net["signal"]
-
-                if signal >= SIGNAL_THRESHOLD_DBM:
-                    self.log.info("尝试连接: %s (信号: %d%%)", ssid, signal)
-                    if self._switch_to(ssid, force=True):   # v0.3.1.60 R2：恢复路径绕冷却
-                        reconnected = True
-                        break
-
-            # 优先级列表中无可连接网络 → 尝试所有 NetworkManager 已保存的网络
-            if not reconnected and not available:
-                self.log.info("优先级列表无可连接网络，尝试所有 NM 已保存连接...")
-                saved = self._get_saved_connections()
-                for ssid in saved:
-                    self.log.info("尝试已保存网络: %s", ssid)
-                    if self._switch_to(ssid, force=True):   # v0.3.1.60 R2：恢复路径绕冷却
-                        reconnected = True
-                        break
-
-            # 所有 WiFi 都无法连接 → 自动启用 AP 热点
-            if not reconnected:
-                self.log.info("所有网络均无法连接，启动 AP 热点...")
-                self._start_ap_fallback()
+            self._recover_network(at_home, home_allowed)
 
         self.log.info("完整检测完成")
+
+    def _recover_network(self, at_home: bool, home_allowed: set) -> None:
+        """断网恢复：白名单优先 → 全表 → 已保存连接 → AP fallback。
+
+        v0.3.1.101 / M170：从 `full_check` 的 else 分支原样抽出，供「M69 收口」
+        （在家白名单不可信、且当前网络也不通）复用同一套恢复链，避免两份实现漂移。
+        """
+        available, _diag = self._scan_available()
+        reconnected = False
+
+        # M69: 在家时重连只尝试白名单网络
+        if at_home:
+            allowed = [n for n in available if n["ssid"] in home_allowed]
+            if allowed:
+                available = allowed
+            else:
+                self.log.info("在家但白名单网络不可见，保持完整重连流程")
+        for net in available:
+            ssid = net["ssid"]
+            signal = net["signal"]
+
+            # 恢复路径**不跳过**失败记忆里的网络：此刻已经断网，宁可再试一次
+            # （失败记忆只用于"主动优化"不把设备往已知坏网里带）
+            if signal >= SIGNAL_THRESHOLD_DBM:
+                self.log.info("尝试连接: %s (信号: %d%%)", ssid, signal)
+                # 恢复路径**不因"无外网"回滚/记黑名单**：这时很可能整条上行都断
+                # （蜂窝/家里宽带都在故障），回滚无处可去，还会把唯一能关联的网络
+                # 拉黑 30 分钟；更关键的是旧行为里"已关联"就算恢复 → 不开 AP，
+                # 若改成"无外网=失败"会在整网故障时平白多开一个热点。所以：
+                # 关联成功即算恢复，是否真的通了交给 `_net_watch` 判死与处置。
+                if self._switch_to(ssid, force=True, verify=False):   # v0.3.1.60 R2：绕过冷却
+                    reconnected = True
+                    if not self._verify_after_switch(ssid):
+                        self.log.warning("已关联 %s 但探测无外网（不启动 AP，交由看门狗判死）", ssid)
+                    break
+
+        # 优先级列表中无可连接网络 → 尝试所有 NetworkManager 已保存的网络
+        # （此处**不再**跳过失败记忆里的网络：已经无路可走，宁可再试一次）
+        if not reconnected and not available:
+            self.log.info("优先级列表无可连接网络，尝试所有 NM 已保存连接...")
+            saved = self._get_saved_connections()
+            for ssid in saved:
+                self.log.info("尝试已保存网络: %s", ssid)
+                # 同样是恢复路径：关联成功即算恢复，不验证、不回滚、不拉黑
+                if self._switch_to(ssid, force=True, verify=False, retries=1):
+                    reconnected = True
+                    break
+
+        # 所有 WiFi 都无法连接 → 自动启用 AP 热点
+        if not reconnected:
+            self.log.info("所有网络均无法连接，启动 AP 热点...")
+            self._start_ap_fallback()
 
     def _read_location_state(self):
         """读取 web 位置判定落盘（location_detector 每 30s 刷新）。
@@ -3567,7 +3829,8 @@ class WifiSmartSwitch:
             if known:
                 self.log.info("AP 自愈: 发现已知 WiFi %s，尝试回连", known)
                 for ssid in known:
-                    if self._switch_to(ssid):
+                    # AP 自愈是恢复路径：关联成功即算回连（verify 只会白耗 20s+）
+                    if self._switch_to(ssid, verify=False):
                         _write_backoff(AP_BACKOFF_INIT)  # 成功：重置退避
                         _record_ap_try()
                         self.log.info("AP 自愈: 已回连 %s，AP 保持关闭", ssid)

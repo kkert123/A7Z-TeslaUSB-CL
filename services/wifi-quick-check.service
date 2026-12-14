@@ -5,6 +5,9 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
+# M170：AP 自愈分支会调 _switch_to(verify=False)（最长 3×20s 连接重试），
+# 默认 90s 可能被 systemd 中途杀掉 → 停在"已断开未连回"的半路
+TimeoutStartSec=180
 ExecStart=/usr/bin/python3 /opt/radxa_data/teslausb/wifi_service.py --quick
 StandardOutput=journal
 StandardError=journal

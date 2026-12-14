@@ -47,6 +47,20 @@ RESPONSE_TIMEOUT = 8        # 服务响应超时（秒），放宽避免单线�
 # 「重启该服务 = 整机复位」的窗口。
 STARTUP_GRACE_SECONDS = 30
 
+# v0.3.1.101 / M169：关机期兜底（2026-12-13 实证）
+# 现象：点 Web 重启后 systemd 关机卡死 9.5 分钟，而本守护在收到 SIGTERM 的**瞬间**
+# 就 magic close 解除武装 → 卡死后没有任何东西能复位，只能去车里断电。
+# 改法：确认是「系统关机」时不再立即解除武装，而是 fork 一个脱离的子进程继续喂狗
+# SHUTDOWN_FEED_SECONDS，窗口结束后**停止喂狗且不写 magic close**：
+#   · 正常关机（实测 22s）在窗口内完成 → 内核下线；sunxi_wdt 在 reboot 时会
+#     disarm（watchdog_stop_on_reboot），所以不会把武装带进下一次启动、不会启动循环；
+#   · 关机卡死 → 窗口结束后 16s（驱动固定超时）硬件自动复位整机。
+# 为什么不放宽超时：本机 `/sys/class/watchdog/watchdog0/` **没有** timeout/max_timeout
+# 属性，sunxi_wdt 的 WDT_MAX_TIMEOUT=16，WDIOC_SETTIMEOUT(>16) 必返 EINVAL ——
+# 那会静默退回 magic close，等于本特性从未生效（交叉审查指出，已实测确认属性缺失）。
+SHUTDOWN_FEED_SECONDS = 60
+
+
 # 关键服务列表（需监控）
 # 注意：只列入常驻服务，teslausb-gadget 仅在 USB 连接 Tesla 时运行，不列入
 CRITICAL_SERVICES = [
@@ -99,6 +113,25 @@ NET_STATE_FILE = "/opt/radxa_data/teslausb/data/watchdog_net_state.json"
 NET_STATE_LEGACY_FILE = "/opt/radxa_data/teslausb/data/watchdog_net_reboot_at"
 GUARD_STATUS_FILE = "/opt/radxa_data/teslausb/data/guard_status.json"
 WLAN_IFACE = "wlan0"
+
+# ── 恢复推送降噪 + 探测明细（v0.3.1.101 / M170，2026-12-14 实测）────────────
+# 现象：一天推 18 条「网络已恢复」，其中 15 条「断开约 0 分钟、期间自动处置 0 次」
+# —— 只要有一轮探测（3 目标 × 2s 全挂）失败，下一个成功 tick 就推一条，零信息量。
+# 且 probe 失败只返回 False，**不落任何明细**，事后无法定位是哪个目标/哪条上行。
+# 策略（用户 2026-12-14 定）：
+#   · 断开 < net_push_min_down_s（默认 60s）且期间**没有**自动处置 → 只记日志不推；
+#   · 有过处置（invalid>0）→ 必推（这是有价值的事件）；
+#   · 两次推送间隔 < net_push_merge_s（默认 900s）且本次无处置 → 合并，不重复推；
+#   · 探测失败明细追加到 /var/log/teslausb-net.log（绕开 journal，M152 教训），
+#     同一结果 60s 内只写一条（M160 刷屏教训）。
+NET_PUSH_MIN_DOWN_S = 60
+NET_PUSH_MERGE_S = 900
+NET_PUSH_STATE_FILE = "/opt/radxa_data/teslausb/data/net_push_state.json"
+NET_PUSH_CFG_TTL_S = 60                 # 配置缓存 60s（别每 5s 读一次 JSON）
+NET_DIAG_LOG = "/var/log/teslausb-net.log"
+NET_DIAG_LOG_MAX = 2 * 1024 * 1024      # 2MB × 2 轮转
+NET_DIAG_MIN_INTERVAL_S = 60            # 同结果明细最小间隔
+SENTRY_CONFIG_FILE_WD = "/opt/radxa_data/teslausb/config/sentry.json"
 
 
 # ── Tailscale TUN 自愈（2026-12-01，同一缺陷两次复发后新增）──────────
@@ -165,6 +198,11 @@ HEALTHY_LOG_EVERY = 12
 class HardwareWatchdog:
     """硬件看门狗监控器"""
 
+    # v0.3.1.101 / M169：关机期兜底参数。
+    # 设为**类属性**（值取模块常量）而不是代码里直接引用模块名 —— 离线测试才能
+    # 把它覆写成毫秒级窗口；同时保留模块级常量作为文档与默认值。
+    SHUTDOWN_FEED_SECONDS = SHUTDOWN_FEED_SECONDS
+
     # v0.3.1.100：状态文件写失败的告警限流开关（同进程只报一次）。
     # 类属性而非实例属性 —— 一处失败 = 整个目录不可写，所有实例共享事实。
     _netstate_write_warned = False
@@ -174,6 +212,13 @@ class HardwareWatchdog:
         self.watchdog_fd = None   # 保持打开的看门狗文件描述符
         # v0.3.1.66 / M107：已决定重启 → 信号处理器不得 magic close（要保持武装）
         self._want_reboot = False
+        # v0.3.1.101 / M169：关机喂狗子进程只允许 fork 一次（幂等闩锁）
+        self._shutdown_feeder_spawned = False
+        # v0.3.1.101 / M170：恢复推送降噪（上次推送时刻 / 配置缓存 / 明细限速）
+        self._net_push_last_at = 0.0
+        self._net_push_cfg_cache = None
+        self._net_diag_last = 0.0
+        self._net_ctx = {}               # 上一轮 _net_watch 的窗口快照（供明细日志）
         # v0.3.1.99 / M161：本次启动是否已判定过「上次兜底复位是否有效」。
         # 每次启动只判一次，判据是「开机满 NET_FALLBACK_VERIFY_S 时有没有网」。
         self._fallback_verified = False
@@ -256,6 +301,116 @@ class HardwareWatchdog:
             logger.error("喂狗失败: %s", e)
             return False
 
+    # ── 关机期兜底（v0.3.1.101 / M169）──
+
+    def _system_is_shutting_down(self) -> bool:
+        """区分「整机关机」与「只是 stop/restart 本服务」。
+
+        只有前者才值得保持武装（后者若保持武装 = 一次 restart 就整机复位，M107）。
+        `/run/nologin` 是 shutdown 二进制创建的，最快且无 fork；仅在它不存在时
+        才退到 systemctl 查询，并且任何异常都按「不是关机」处理（保守）。
+        """
+        try:
+            if os.path.exists("/run/nologin"):
+                return True
+            r = subprocess.run(["systemctl", "is-system-running"],
+                               capture_output=True, text=True, timeout=2)
+            return (r.stdout or "").strip() in ("stopping", "offline")
+        except Exception:                             # noqa: BLE001
+            return False
+
+    def _feed_loop(self, seconds: float) -> None:
+        """在 seconds 内持续喂狗；失败即止（**不**解除武装）。"""
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            if not self.pet_watchdog():
+                break
+            time.sleep(2)
+
+    def _spawn_shutdown_feeder(self) -> bool:
+        """fork 一个脱离的喂狗子进程，返回 True 表示已交给它。
+
+        两个关键点（都由交叉审查指出后核实）：
+          1) 不在信号处理器里直接阻塞喂 60s —— systemd 的 stop job 要等本进程退出，
+             阻塞 60s 等于**每次正常重启都多等 60 秒**。所以主进程立刻退出。
+          2) 子进程必须 `setsid()` **且** unit 需要 `KillMode=process`：setsid 只换
+             session/pgid、不换 cgroup，默认的 control-group 会在 unit 停止时把
+             整个 cgroup 杀掉，兜底就落空。`services/teslausb-watchdog.service`
+             已显式设置（该单元原先不在仓库，本次一并纳入）。
+        """
+        fork = getattr(os, "fork", None)
+        if fork is None:                 # Windows/无 fork 平台：退化到内联（仅供测试）
+            return False
+        try:
+            pid = fork()
+        except OSError as e:
+            logger.warning("fork 喂狗子进程失败（%s），退化为内联喂狗", e)
+            return False
+        if pid != 0:
+            self._shutdown_feeder_spawned = True
+            logger.info("已 fork 喂狗子进程 pid=%s，主进程立即退出以放行关机", pid)
+            return True
+        # ── 子进程 ──
+        # 先忽略信号：systemd-shutdown 末段会向所有剩余进程发 SIGTERM，
+        # 若不忽略，子进程会再次进入 handle_stop_signal → 再 fork 一代（审查指出）。
+        for _name in ("SIGTERM", "SIGINT", "SIGHUP"):
+            _sig = getattr(signal, _name, None)
+            if _sig is not None:
+                try:
+                    signal.signal(_sig, signal.SIG_IGN)
+                except (ValueError, OSError):
+                    pass
+        try:
+            os.setsid()
+        except OSError:
+            pass
+        try:
+            self._feed_loop(self.SHUTDOWN_FEED_SECONDS)
+            logger.warning("关机喂狗窗口结束，子进程退出且**不**解除武装"
+                           "（16s 后硬件复位；若关机已完成则无影响）")
+            # 硬复位会丢 page cache：把本次判断与日志刷盘，保证事后可查
+            try:
+                os.sync()
+            except Exception:            # noqa: BLE001
+                pass
+        except Exception:                # noqa: BLE001
+            pass
+        os._exit(0)
+
+    def feed_through_shutdown(self, signum) -> None:
+        """关机期间继续喂狗；窗口结束后**不解除武装**，留给硬件兜底。"""
+        # 一律走 self.*（而非模块常量）：离线测试要能覆写成毫秒级窗口。
+        if self._shutdown_feeder_spawned:
+            logger.info("关机喂狗子进程已在运行，忽略重复的 %s", signum)
+            return
+        feed_s = self.SHUTDOWN_FEED_SECONDS
+        logger.warning("收到信号 %s：系统关机中，保持看门狗武装 %.0fs —— "
+                       "若关机卡死，此后约 %.0fs 由硬件自动复位",
+                       signum, feed_s, feed_s + 16)
+        if self._spawn_shutdown_feeder():
+            return
+        self._feed_loop(feed_s)
+        logger.warning("关机喂狗窗口结束，退出且**不**解除武装（留给硬件兜底）")
+        try:
+            os.sync()
+        except Exception:                # noqa: BLE001
+            pass
+
+    def handle_stop_signal(self, signum) -> None:
+        """处理「被停止」：区分整机关机 / 服务 stop-restart / 已决定重启三种情形。
+
+        抽成独立方法是为了可离线测试 —— 真实信号处理器会 os._exit，
+        在单测里既不可断言也不可控（自审踩过）。
+        """
+        if self._want_reboot:
+            logger.info("收到信号 %s：已决定重启，保持看门狗武装", signum)
+        elif self._system_is_shutting_down():
+            # M169：整机关机时不再立即解除武装 —— 否则关机卡死就没有兜底
+            self.feed_through_shutdown(signum)
+        else:
+            logger.info("收到信号 %s：服务被停止（非关机），安全关闭看门狗后退出", signum)
+            self.stop_watchdog()
+
     def install_signal_handlers(self) -> None:
         """v0.3.1.66 / M107：把「被停止」变成安全路径。
 
@@ -266,11 +421,7 @@ class HardwareWatchdog:
         实测内核证据：`watchdog: watchdog0: watchdog did not stop!`。
         """
         def _handler(signum, _frame):
-            if self._want_reboot:
-                logger.info("收到信号 %s：已决定重启，保持看门狗武装", signum)
-            else:
-                logger.info("收到信号 %s：安全关闭看门狗后退出", signum)
-                self.stop_watchdog()
+            self.handle_stop_signal(signum)
             os._exit(0)
 
         for name in ("SIGTERM", "SIGINT", "SIGHUP"):
@@ -402,21 +553,128 @@ class HardwareWatchdog:
 
         每个目标之间补喂一次狗：3 个目标各 2s 超时，最坏 9s，加上前后各段
         子检查很容易越过 16s 硬件窗口（N4）。
+
+        v0.3.1.101 / M170：失败时把**每个目标**的 rc/耗时落文件日志
+        （`/var/log/teslausb-net.log`）。此前只返回 False，事后无法回答
+        「是哪个目标挂了、花了多久、当时哪条上行」—— 12-14 的 18 条推送全靠猜。
         """
         test_hosts = ["8.8.8.8", "1.1.1.1", "baidu.com"]
+        failed = []
         for host in test_hosts:
             self._pet_if_active()
+            t0 = time.monotonic()
             try:
                 result = subprocess.run(
                     ["ping", "-c", "1", "-W", "2", host],
                     capture_output=True,
                     timeout=3,
                 )
+                dt = time.monotonic() - t0
                 if result.returncode == 0:
                     return True
-            except Exception:
-                continue
+                failed.append("%s rc=%d %.2fs" % (host, result.returncode, dt))
+            except subprocess.TimeoutExpired:
+                failed.append("%s timeout %.2fs" % (host, time.monotonic() - t0))
+            except Exception as e:                   # noqa: BLE001
+                failed.append("%s err=%s" % (host, str(e)[:40]))
+        self._log_net_probe_fail(failed)
         return False
+
+    def _net_push_cfg(self) -> Dict:
+        """读推送降噪配置（默认值兜底，缺键/坏文件都不抛）。
+
+        缓存 NET_PUSH_CFG_TTL_S 秒：本函数在主循环里每次"恢复"才调用，但主循环
+        5s 一轮，直接读 JSON 会白耗 IO。
+        """
+        now = time.time()
+        cached = getattr(self, "_net_push_cfg_cache", None)
+        if cached and now - cached[0] < NET_PUSH_CFG_TTL_S:
+            return cached[1]
+        cfg = {"min_down_s": NET_PUSH_MIN_DOWN_S,
+               "merge_s": NET_PUSH_MERGE_S,
+               "enabled": True}
+        try:
+            with open(SENTRY_CONFIG_FILE_WD, "r", encoding="utf-8") as f:
+                conf = json.load(f) or {}
+            if isinstance(conf.get("net_push_enabled"), bool):
+                cfg["enabled"] = conf["net_push_enabled"]
+            for key, dst in (("net_push_min_down_s", "min_down_s"),
+                             ("net_push_merge_s", "merge_s")):
+                v = conf.get(key)
+                if isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0:
+                    cfg[dst] = int(v)
+        except Exception:                            # noqa: BLE001
+            pass                                     # 缺文件/坏 JSON → 全默认
+        self._net_push_cfg_cache = (now, cfg)
+        return cfg
+
+    def _load_net_push_state(self) -> float:
+        """上次推送时刻（wall clock）。坏文件按 0（不阻塞推送）。"""
+        try:
+            with open(NET_PUSH_STATE_FILE, "r", encoding="utf-8") as f:
+                v = json.load(f).get("last_push_at")
+            return float(v) if isinstance(v, (int, float)) else 0.0
+        except Exception:                            # noqa: BLE001
+            return 0.0
+
+    def _save_net_push_state(self, at: float) -> None:
+        """原子写（M114/M122：常驻进程共享状态文件必须原子替换）。"""
+        d = os.path.dirname(NET_PUSH_STATE_FILE) or "."
+        try:
+            os.makedirs(d, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(prefix=".netpush-", dir=d)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump({"last_push_at": at}, f)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp, NET_PUSH_STATE_FILE)
+            except Exception:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+        except Exception as e:                       # noqa: BLE001
+            logger.warning("推送状态写入失败（不阻塞推送）: %s", e)
+
+    def _log_net_probe_fail(self, details) -> None:
+        """三目标全挂 → 追加一条明细到文件日志（限速 + 2MB×2 轮转）。
+
+        `dry_run`（`--check` 单次诊断）下不写：该模式的契约是**只读**，
+        运维排障不该顺手改任何落盘状态（M161 教训的同一约束）。
+        """
+        if self.dry_run:
+            return
+        now = time.time()
+        if now - getattr(self, "_net_diag_last", 0) < NET_DIAG_MIN_INTERVAL_S:
+            return
+        self._net_diag_last = now
+        m = self.status.get("metrics") or {}
+        link = m.get("wlan_link") if isinstance(m.get("wlan_link"), dict) else {}
+        ctx = getattr(self, "_net_ctx", {}) or {}
+        line = ("%s [net-fail] ssid=%s link=%s why=%s uptime=%s "
+                "since_up=%s link_since_up=%s invalid=%s | %s\n" % (
+                    time.strftime("%Y-%m-%d %H:%M:%S"),
+                    link.get("profile") or m.get("wifi_ssid") or "-",
+                    link.get("connected"),
+                    (link.get("reason") or "-")[:40],
+                    int(self._uptime_seconds()),
+                    int(ctx.get("since_up") or 0),
+                    int(ctx.get("link_since_up") or 0),
+                    int(ctx.get("invalid") or 0),
+                    " ; ".join(details) or "-"))
+        try:
+            try:
+                if os.path.getsize(NET_DIAG_LOG) > NET_DIAG_LOG_MAX:
+                    os.replace(NET_DIAG_LOG, NET_DIAG_LOG + ".1")
+            except OSError:
+                pass
+            with open(NET_DIAG_LOG, "a", encoding="utf-8") as f:
+                f.write(line)
+                f.flush()
+        except Exception as e:                       # noqa: BLE001
+            logger.warning("网络探测明细写入失败: %s", e)
 
     def check_web_service(self, port: int = 5000) -> bool:
         """检查 Web 服务是否响应"""
@@ -1404,6 +1662,9 @@ class HardwareWatchdog:
         # 再读状态 —— 反过来会把它的修改用内存里的旧副本覆盖掉。
         self._verify_fallback_reboot(network_ok)
         st = self._net_state()
+        # M170：留给 `_log_net_probe_fail` 做上下文（探测在下一轮开始时先跑，
+        # 拿到的是上一轮窗口快照 —— 差一个 5s tick，对定位「哪一轮开始断」足够）
+        self._net_ctx = dict(st)
         now_up = self._uptime_seconds()
 
         # 状态文件里的起点比当前 uptime 还大 = 中间重启过，窗口天然失效。
@@ -1432,12 +1693,38 @@ class HardwareWatchdog:
             elif st["link_since_up"] and now_up > 0:
                 down_s = int(now_up - st["link_since_up"])
             if down_s or st["invalid"]:
-                logger.info("网络已恢复（断开约 %d 分钟，累计处置 %d 次）",
-                            max(0, down_s) // 60, int(st["invalid"]))
-                if not dry:
+                # M170：判据与「推送」分开 —— 日志永远记，推送按规则收敛
+                duration = ("%d 秒" % down_s) if down_s < 60 else ("%d 分钟" % (down_s // 60))
+                inv = int(st["invalid"])
+                cfg = self._net_push_cfg()
+                push = bool(inv > 0) or down_s >= cfg["min_down_s"]
+                reason = "处置过(%d 次)" % inv if inv else "达阈值(%ds)" % cfg["min_down_s"]
+                if push and not cfg["enabled"]:
+                    push, reason = False, "推送已禁用(net_push_enabled=false)"
+                if push and inv == 0:
+                    last = getattr(self, "_net_push_last_at", 0.0)
+                    if not last:
+                        last = self._load_net_push_state()
+                    delta = time.time() - last if last else None
+                    if last and delta is not None and delta < 0:
+                        # 无 RTC：时钟回拨会让 last 落在未来。不能拿它挡真实推送，
+                        # 但也要留痕（M169 同型：时钟不可信时选保守方向）
+                        logger.warning("上次推送时刻在未来（last=%.0f，疑似时钟回拨）→ 本轮不合并", last)
+                    elif (last and delta is not None and delta < cfg["merge_s"]
+                          and down_s < cfg["merge_s"]):
+                        # 只在「短断开」时合并：断开本身已经超过合并窗口（例如 10 分钟
+                        # 真断网）必须推，不能被"5 分钟前推过一次"吞掉（交叉审查指出）
+                        push = False
+                        reason = "已合并(%ds 内推过)" % int(delta)
+                logger.info("网络已恢复（断开 %s，累计处置 %d 次）→ %s",
+                            duration, inv,
+                            ("推送：" + reason) if push else ("不推送：" + reason))
+                if push and not dry:
                     self._notify_wecom(
-                        "【A7Z】网络已恢复：断开约 %d 分钟，期间自动处置 %d 次。"
-                        % (max(0, down_s) // 60, int(st["invalid"])))
+                        "【A7Z】网络已恢复：断开 %s，期间自动处置 %d 次。"
+                        % (duration, inv))
+                    self._net_push_last_at = time.time()
+                    self._save_net_push_state(self._net_push_last_at)
             st["since_up"] = 0
             st["link_since_up"] = 0
             st["invalid"] = 0
@@ -1657,6 +1944,12 @@ class HardwareWatchdog:
         # N4：这一段最耗时（3 次 ping 各 2s + web 5s），先补喂一次狗，
         # 避免整轮检查逼近 16s 硬件窗口被误判成卡死。
         self._pet_if_active()
+        # M170：先刷一次窗口上下文 —— 探测失败时 `_log_net_probe_fail` 要用它；
+        # 放在探测之后会让"断网第一轮"永远打出 since_up=0（交叉审查指出）
+        try:
+            self._net_ctx = dict(self._net_state())
+        except Exception:                # noqa: BLE001
+            pass
         network = self.check_network_connectivity()
         self.status["metrics"]["network"] = network
         link_ok, profile, link_why = self.wlan_link_info()

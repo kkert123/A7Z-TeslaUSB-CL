@@ -1,0 +1,21 @@
+[Unit]
+Description=TeslaUSB Hardware Watchdog Daemon
+After=network.target teslausb-web.service teslausb-sentry.service
+
+[Service]
+Type=simple
+User=root
+Group=root
+WorkingDirectory=/opt/radxa_data/teslausb
+ExecStart=/usr/bin/python3 -u /opt/radxa_data/teslausb/hardware_watchdog.py --daemon --interval 5
+Restart=always
+RestartSec=5
+# v0.3.1.101 / M169：关机时守护会 fork 一个脱离的喂狗子进程，窗口结束后停喂、
+# 让硬件看门狗复位卡死的关机。默认 KillMode=control-group 会在 unit 停止时把
+# 整个 cgroup 杀光，那个子进程会被立刻带走 → 兜底落空。故显式 process。
+KillMode=process
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

@@ -588,6 +588,9 @@ class LocationDetector:
         self._last_location: Optional[LocationInfo] = None
         self._on_location_change: Optional[Callable[[LocationInfo, LocationInfo], None]] = None
         self._on_wifi_switch_needed: Optional[Callable[[str, str], None]] = None
+        # v0.3.1.101 / M170：「建议切换」日志去重（同一 state+当前SSID 10 分钟一条）。
+        # 此前每 30s 一条 → 2026-12-14 实测 489 条/天，且没有任何消费者（纯噪音）。
+        self._switch_log_last: dict = {}
         
         # 初始化自定义 API（如果启用）
         if self.use_custom_api and self.auth_password:
@@ -973,11 +976,15 @@ class LocationDetector:
         if state == LocationState.HOME and not matches([current_wifi], self.home_wifi_ssids):
             if self.home_wifi_ssids:  # 有配置家庭 WiFi
                 needs_switch = True
-                logger.info(f"在家但连接了非家庭 WiFi '{current_wifi}'，建议切换")
+                self._log_switch_suggest(
+                    "在家但连接了非家庭 WiFi '%s'，建议切换" % current_wifi,
+                    key=("home", current_wifi))
         elif state == LocationState.AWAY and matches([current_wifi], self.home_wifi_ssids):
             if self.hotspot_ssids:  # 有配置热点
                 needs_switch = True
-                logger.info(f"外出但连接了家庭 WiFi '{current_wifi}'，建议切换到热点")
+                self._log_switch_suggest(
+                    "外出但连接了家庭 WiFi '%s'，建议切换到热点" % current_wifi,
+                    key=("away", current_wifi))
         
         location_info = LocationInfo(
             state=state,
@@ -1014,6 +1021,20 @@ class LocationDetector:
         self._persist_location_state(location_info)
         return location_info
     
+    def _log_switch_suggest(self, msg: str, key: tuple, window: float = 600.0) -> None:
+        """「建议切换」日志去重（v0.3.1.101 / M170）。
+
+        本字段（`needs_wifi_switch`）当前**没有消费者**，实际切换由 `wifi_service`
+        按 `data/location_state.json` 自己决定；所以这里逐轮打印毫无价值，只会
+        把日志刷到 489 条/天。同一 (状态, 当前 SSID) 组合 window 秒内只打一条。
+        """
+        now = time.time()
+        last = self._switch_log_last.get(key, 0.0)
+        if now - last < window:
+            return
+        self._switch_log_last[key] = now
+        logger.info(msg)
+
     def _persist_location_state(self, info) -> None:
         """位置状态落盘（M69）：供 wifi_service 等独立进程读取，
         免去它们各自直连 TeslaMate 的开销与登录副作用。"""

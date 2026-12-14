@@ -1,0 +1,25 @@
+[Unit]
+Description=TeslaUSB A7Z Shutdown Trace (关机卡死取证)
+Documentation=https://github.com/kkert123/A7Z-TeslaUSB-CL
+# 关机钩子标准写法：DefaultDependencies=no + Conflicts/Before=shutdown.target。
+# 只观测，不参与任何关机决策；ExecStop 里的脚本失败也不得影响关机。
+DefaultDependencies=no
+After=basic.target
+Before=shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# KillMode=process：ExecStop 用 setsid 起的采样进程**不会被本单元的 stop 杀掉**，
+# 因此能在后续关机过程中持续写 /var/log/shutdown-trace.log（这正是目的）。
+# 代价：系统下线前它一直在跑，属预期（systemd-shutdown 最终会收掉）。
+KillMode=process
+# ExecStop 本身只做 fork+exit，5s 足够；卡死是采样进程的事，不阻塞关机。
+TimeoutStopSec=5
+ExecStart=/bin/true
+# 用 /bin/sh 显式解释脚本：sftp/打包可能丢执行位，直接执行会 EACCES（审查指出）。
+ExecStop=/bin/sh -c 'setsid /bin/sh /opt/radxa_data/teslausb/shutdown_trace.sh </dev/null >/dev/null 2>&1 &'
+
+[Install]
+WantedBy=multi-user.target

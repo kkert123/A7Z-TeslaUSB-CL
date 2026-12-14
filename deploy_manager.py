@@ -180,6 +180,14 @@ class Config:
         # AP 客户端事件回调（v0.3.1.54：hostapd_cli -a 断开→15s 让出回连，
         # 引用方：wifi_service._ap_start_client_monitor；M71：服务依赖文件必须随包）
         "ap_client_event.sh",
+        # 关机卡死取证（v0.3.1.101 / M169）：ExecStop 里 setsid 拉起，持续采样
+        # systemctl list-jobs 到 /var/log/shutdown-trace.log，绕开会先死的 journald
+        "shutdown_trace.sh",
+        "services/teslausb-shutdown-trace.service",
+        # 硬件看门狗单元（v0.3.1.101 / M169：原先只存在于设备、不在仓库）。
+        # 纳入仓库是为了固化 KillMode=process —— 关机时 fork 的喂狗子进程必须
+        # 不被 unit 停止杀光，否则卡死仍无兜底。
+        "services/teslausb-watchdog.service",
         # USB gadget script (2026-07-08)
         # auto present service (2026-07-08 v92)
         "auto_present_service.py",

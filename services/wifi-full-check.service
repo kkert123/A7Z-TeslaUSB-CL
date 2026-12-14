@@ -5,6 +5,11 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
+# M170（2026-12-14）：本轮起 full_check 多了「切换后活体验证 + 失败回滚」两段网络等待，
+# 最坏路径（扫描 19s + 每个候选 连接 3×20s + 验证 21s + 回滚 1×20s，恢复链还可能连多个
+# SSID）会远超 oneshot 默认 90s；
+# 被 systemd 中途 SIGTERM 会停在「已 disconnect、尚未连回」的半路，比不做验证更糟。
+TimeoutStartSec=300
 ExecStart=/usr/bin/python3 /opt/radxa_data/teslausb/wifi_service.py --full
 StandardOutput=journal
 StandardError=journal

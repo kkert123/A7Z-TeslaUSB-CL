@@ -1,10 +1,15 @@
 [Unit]
 Description=TeslaUSB Mode Controller - Auto Present Mode
-After=network.target samba-ad-dc.service smbd.service nmbd.service
-Wants=samba-ad-dc.service smbd.service nmbd.service
+# 不依赖 Samba：present_usb.sh 第一步就是 stop smbd nmbd，用 Wants= 先拉起再停
+# 等于白付 nmbd 的 60.7s 启动时间（2026-12-13，M168），而这段时间 gadget 不存在，
+# usb_guard 会误判链路故障并先行重建 → 一次冷启动 gadget 建两次。
+After=network.target
 
 [Service]
 Type=oneshot
+# 设备就绪等待不放这里：systemd 会对 Exec*= 行做 $ 变量展开（单引号挡不住），
+# 循环计数器必须写 $$ 才安全，容易踩坑。改由 usb_gadget_init.sh 在绑定 LUN 前等待，
+# 这样 present_usb / misc_routes / auto_present / usb_guard L2 四条路径全都覆盖。
 ExecStart=/opt/radxa_data/present_usb.sh
 RemainAfterExit=yes
 StandardOutput=journal

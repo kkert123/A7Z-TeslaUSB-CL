@@ -81,6 +81,13 @@ remount_all_ro() {
 start_gadget() {
     green "=== USB Gadget v9 (Present 模式，全分区只读挂载) ==="
 
+    # Present 模式不得有 Samba 持有分区（架构总览 §2：两边同时写 exFAT 必损坏）。
+    # 收在此处而非各调用点：present_usb.sh（开机）、misc_routes 手动切 Present、
+    # auto_present_service 超时自动切回——三条路径全都经过本函数（M74 单 owner 思想）。
+    # 必须在「步骤 5 卸载分区」之前：smbd 若持着 p2 句柄，umount 会失败退 umount -l，
+    # 旧 rw superblock 仍在写，与车机形成双写（M102 家族）。
+    systemctl stop smbd nmbd 2>/dev/null || true
+
     echo "  步骤 1/9: ConfigFS..."
     mountpoint -q /sys/kernel/config || mount -t configfs none /sys/kernel/config
 
@@ -140,6 +147,20 @@ start_gadget() {
     echo "A7Z-TESLA-0001" > "$GADGET_DIR/strings/0x409/serialnumber"
 
     echo "  步骤 8/9: 绑定分区 (nofua=1, removable=1)..."
+    # 设备就绪闸（2026-12-13，M168）：nvme 分区不在 fstab（全靠脚本挂载），开机早期
+    # 可能尚未枚举完成。LUN 绑定到不存在的设备会静默失败（下面的 continue 不中止）
+    # → gadget 照样绑 UDC，车机看到一个「缺盘的空 U 盘」。
+    # 放在此处而非 systemd 单元：present_usb（开机）/ misc_routes（手动切）/
+    # auto_present（超时自动切回）/ usb_guard L2 四条路径都经过本函数，一处覆盖全部。
+    # 实测 p2..p5 在 +4.58s 出现，正常情况零等待。
+    for dev in "${LUN_DEVICES[@]}"; do
+        _wn=0
+        while [ ! -b "$dev" ] && [ "$_wn" -lt 60 ]; do
+            sleep 0.5
+            _wn=$((_wn + 1))
+        done
+        [ -b "$dev" ] || yellow "    $dev 未就绪（已等 30s，仍继续）"
+    done
     mkdir -p "$GADGET_DIR/functions/mass_storage.usb0"
     for i in "${!LUN_DEVICES[@]}"; do
         device="${LUN_DEVICES[$i]}"
@@ -279,6 +300,9 @@ case "${1:-start}" in
     start)   start_gadget ;;
     stop)    stop_gadget ;;
     status)  show_status ;;
-    restart) stop_gadget; sleep 2; start_gadget ;;
+    # restart 常被 usb_guard L2 调用：stop_gadget 会对 p3/p4/p5 跑 fsck.exfat -y，
+    # 而 Samba 可能正持着 /mnt/music 的句柄（Edit 下共享）——必须先停 Samba 再卸载/fsck，
+    # 否则等于对「仍被持有的文件系统」做修复（M102 家族）。start_gadget 内的 stop 此时幂等。
+    restart) systemctl stop smbd nmbd 2>/dev/null || true; stop_gadget; sleep 2; start_gadget ;;
     *)       echo "用法: $0 {start|stop|status|restart}" ;;
 esac

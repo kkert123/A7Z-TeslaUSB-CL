@@ -24,6 +24,19 @@ usb_guard.py — USB Gadget 链路守护（独立常驻服务）
 - 线在位: /sys/class/power_supply/tcpm-source-psy-14-004e/online  (1=在位 / 0=离位)
 - 健康:   /sys/class/udc/<udc>/state == 'configured'
 
+介质层判据（v0.3.1.101，M166 —— **只读观测版，不动作**）
+---------------------------------------------------------
+`state == 'configured'` 只证明 USB 设备**枚举**成功，证明不了「设备里的盘还在」。
+主机（车机 / PC）下发 SCSI eject / START STOP UNIT 后，内核会把
+`functions/mass_storage.usb0/lun.N/file` **清空**，而 UDC state 仍是 configured
+→ 旧判据全程判健康，故障**静默不可观测**（与 M80 同类：判据维度少一层）。
+
+故新增介质层采样 `_lun_snapshot()`，三态：
+    ok / empty（真正掉了介质）/ mismatch（指向非期望设备）/ absent / unknown
+本版**只记录、不动作**：目的是先取证「现场到底多久发生一次 eject、持续多久」。
+累计数据落 data/usb_guard_lun_obs.json（跨重启），几日后据 `empty_episodes`
+与 `total_empty_seconds` 决定是否升级为自动热回绑。
+
 *注意1* current_speed **不能**单独当健康判据 —— 故障②卡死时它仍显示
         super-speed-plus，看着完全正常。
 *注意2* 正常枚举瞬态实测仅 1–4s（16:05:04→05、16:05:32→33、16:08:18→22），
@@ -57,6 +70,7 @@ import fcntl
 import json
 import logging
 import os
+import stat
 import subprocess
 import sys
 import time
@@ -104,6 +118,21 @@ REBOOT_REQUEST_FILE = DATA_DIR + "/usb_guard_reboot_request.json"
 # present_usb.sh 共同维护）：present / edit。用于区分「gadget 故意解绑」与
 # 「链路卡死」——见 tick() 的 Edit 模式闸（教训 M103）。
 MODE_FILE = "/tmp/teslausb_mode"
+
+# ── 介质层（v0.3.1.101，M166；只读观测，不做任何写操作）──
+# mass_storage 功能目录：lun.N/file 为空 = 主机 eject 后未回绑。
+LUN_FUNC_DIR = GADGET_DIR + "/functions/mass_storage.usb0"
+# 顺序与取值必须与 usb_gadget_init.sh 的 LUN_DEVICES 一致；
+# 启动首个 tick 会比对实际值并打日志，双源漂移可观测（不自动改绑）。
+LUN_EXPECTED = (
+    (0, "/dev/nvme0n1p2"),   # TESLACAM（本地同时 ro 挂载在 /mnt/teslacam）
+    (1, "/dev/nvme0n1p3"),   # MUSIC
+    (2, "/dev/nvme0n1p4"),   # LIGHTSHOW
+    (3, "/dev/nvme0n1p5"),   # BOOMBOX
+)
+LUN_LABELS = ("TESLACAM", "MUSIC", "LIGHTSHOW", "BOOMBOX")
+# 观测累计（跨重启）：仅在状态跃迁时原子写，避免 microSD 写放大
+LUN_OBS_FILE = DATA_DIR + "/usb_guard_lun_obs.json"
 
 # 重启请求有效期（秒）：看门狗只认这个窗口内的请求，避免陈旧文件在重启后被消费。
 REBOOT_REQUEST_TTL = 600
@@ -209,12 +238,101 @@ def intended_mode() -> str:
     return m if m in ("present", "edit") else ""
 
 
+def _is_block_device(dev: str) -> bool:
+    """设备节点是否存在且为块设备（只用于 detail 说明，不影响三态判定）。"""
+    try:
+        return stat.S_ISBLK(os.stat(dev).st_mode)
+    except OSError:
+        return False
+
+
+def _lun_snapshot() -> tuple:
+    """介质层三态采样。返回 (state, detail)，绝不抛异常。
+
+    ok       : 所有已创建的 lun 目录，file 值 == 期望设备
+    empty    : 存在 lun 目录但 file 读回为空  ← 真正的「盘没了」
+    mismatch : 非空但 != 期望值（人为改绑 / 外部脚本切换，不抢）
+    absent   : gadget 在，但 mass_storage 功能目录不存在（清理残留 / 重建中）
+    unknown  : gadget 目录本身不存在（Edit 模式 / 未初始化）
+
+    只有 empty 是 fail，其余一律不处置（M159 三态：ok/failed/unknown，
+    只有 failed 允许处置）。本版对 empty 也只记录。
+    """
+    if not os.path.isdir(GADGET_DIR):
+        return "unknown", "gadget 目录不存在（Edit 模式或未初始化）"
+    if not os.path.isdir(LUN_FUNC_DIR):
+        return "absent", "mass_storage 功能目录不存在: %s" % LUN_FUNC_DIR
+
+    empties, mismatches, missing_dev, oks = [], [], [], []
+    for idx, dev in LUN_EXPECTED:
+        lun_dir = "%s/lun.%d" % (LUN_FUNC_DIR, idx)
+        if not os.path.isdir(lun_dir):
+            continue      # 该 LUN 未创建（只绑了部分 LUN）→ 不算介质故障
+        cur = _read_text(lun_dir + "/file")
+        if not cur:
+            empties.append("lun.%d(%s)" % (idx, LUN_LABELS[idx]))
+            if not _is_block_device(dev):
+                missing_dev.append(dev)
+        elif cur != dev:
+            mismatches.append("lun.%d=%s(期望 %s)" % (idx, cur, dev))
+        else:
+            oks.append("lun.%d" % idx)
+
+    if empties:
+        detail = "为空: %s" % ",".join(empties)
+        if missing_dev:
+            detail += "；期望设备不存在: %s" % ",".join(missing_dev)
+        return "empty", detail
+    if mismatches:
+        return "mismatch", "指向非期望设备: %s" % ",".join(mismatches)
+    if not oks:
+        return "unknown", "未发现任何已创建的 lun 目录"
+    return "ok", "已绑定: %s" % ",".join(oks)
+
+
+def _load_lun_obs() -> dict:
+    """读介质层观测累计。文件缺失/非法 → 全零基线（绝不抛异常）。"""
+    base = {
+        "empty_episodes": 0,      # 累计发生次数
+        "empty_open": 0,          # 1=当前仍处于空档（跨重启接管用）
+        "empty_since_ts": 0,      # 本次空档起点（epoch）
+        "last_empty_at": "",
+        "last_recover_at": "",
+        "last_empty_seconds": 0,
+        "total_empty_seconds": 0,
+        "max_empty_seconds": 0,
+        # 观测起点（首次落盘时写入，只为"这个统计从什么时候开始算"留证）
+        "baseline_at": "",
+        "baseline_state": "",
+    }
+    try:
+        with open(LUN_OBS_FILE, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+    except (OSError, IOError, ValueError):
+        return base
+    if not isinstance(raw, dict):
+        return base
+    for k, dv in base.items():
+        v = raw.get(k, dv)
+        if isinstance(dv, int):
+            if isinstance(v, bool):
+                continue
+            try:
+                base[k] = max(0, int(v))
+            except (TypeError, ValueError):
+                pass
+        elif isinstance(v, str):
+            base[k] = v[:32]
+    return base
+
+
 def probe() -> dict:
     """只读采样当前链路状态。返回 dict，绝不抛异常。"""
     udc = _read_text(UDC_FILE)
     state = _read_text("%s/%s/state" % (UDC_CLASS_DIR, udc)) if udc else ""
     online = _read_text(PSU_ONLINE)
     voltage = _read_text(PSU_VOLTAGE)
+    lun_state, lun_detail = _lun_snapshot()
 
     if online in ("0", "1"):
         cable = online == "1"
@@ -239,6 +357,8 @@ def probe() -> dict:
         "cable_src": cable_src,
         "healthy": bool(udc) and state == "configured",
         "gadget_ok": os.path.isdir(GADGET_DIR),
+        "lun_state": lun_state,
+        "lun_detail": lun_detail,
     }
 
 
@@ -400,6 +520,15 @@ class UsbGuard(object):
         self.last_push_at = 0.0       # 上次告警推送时刻（冷却用）
         self.last_state = ""          # 上一轮 state，用于变化日志
         self.episode_suppressed = False  # 本故障期是否因熔断被抑制
+        # 介质层观测（只读，M166）：跨重启接管未结束的空档，避免重启把同一次故障多计一次
+        self.lun_obs = _load_lun_obs()
+        self.lun_state_last = "empty" if self.lun_obs["empty_open"] else ""
+        self.lun_empty_since = float(self.lun_obs["empty_since_ts"]) or None
+        if self.lun_obs["empty_open"]:
+            logger.warning("接管未结束的介质空档（自 %s 起，累计 %d 次），本次不重复计数",
+                           self.lun_obs["last_empty_at"] or "(未知)",
+                           self.lun_obs["empty_episodes"])
+        self._baseline_done = False   # 启动基线是否已落盘（首个 tick 处理）
 
     # ── 告警推送（带冷却） ──
     def _push(self, text: str) -> None:
@@ -523,6 +652,77 @@ class UsbGuard(object):
         self.stages_done = set()
         self.episode_suppressed = False
 
+    # ── 介质层观测（只读，M166）──
+    def _save_lun_obs(self) -> None:
+        """仅在状态跃迁时调用：原子写，杜绝每 3s 写盘（microSD 写放大 + 半截文件）。"""
+        self.lun_obs["empty_since_ts"] = int(self.lun_empty_since or 0)
+        _write_json_atomic(LUN_OBS_FILE, self.lun_obs)
+
+    def _ensure_lun_obs_baseline(self, snap: dict, now: float) -> None:
+        """启动后首次 tick 落一次基线，让「观察几天」立刻有可读文件。
+
+        只在两种情况写盘（正常重启零写放大；即使 10s 崩溃重启也不会反复写 SD 卡）：
+          1) 文件不存在            → 建基线（全零计数 + 观测起点）
+          2) 文件存在但无法解析（损坏）→ 回零基线重写并告警
+        文件存在且可解析 → **绝不重写**，不覆盖已累计的 empty_episodes。
+        """
+        if os.path.exists(LUN_OBS_FILE):
+            try:
+                with open(LUN_OBS_FILE, "r", encoding="utf-8") as f:
+                    json.load(f)
+                return                      # 完好 → 不动
+            except (OSError, IOError, ValueError):
+                logger.warning("介质层观测文件损坏，重写零基线: %s", LUN_OBS_FILE)
+        self.lun_obs["baseline_at"] = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now))
+        self.lun_obs["baseline_state"] = str(snap.get("lun_state", ""))[:16]
+        self._save_lun_obs()
+        logger.info("介质层观测基线已建立（起点 %s，当前 %s，%s）",
+                    self.lun_obs["baseline_at"], self.lun_obs["baseline_state"],
+                    snap.get("lun_detail", ""))
+
+    def _observe_lun(self, snap: dict, now: float) -> None:
+        """记录介质层状态跃迁。**不写 sysfs、不动作**，只留证据。
+
+        落盘时机严格限定在跃迁点：ok→empty（新一次空档）、empty→非empty（恢复）。
+        持续为空期间不重复写盘、不重复刷日志。
+        """
+        st = snap.get("lun_state", "")
+        prev = self.lun_state_last
+        if st == prev:
+            return
+        self.lun_state_last = st
+        obs = self.lun_obs
+
+        if st == "empty":
+            self.lun_empty_since = now
+            obs["empty_episodes"] = int(obs.get("empty_episodes", 0)) + 1
+            obs["empty_open"] = 1
+            obs["last_empty_at"] = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now))
+            logger.warning(
+                "介质层异常（观测模式，不动作）：%s | udc=%s state=%s cable=%s online=%s | 累计第 %d 次",
+                snap.get("lun_detail", ""), snap["udc"] or "(空)", snap["state"] or "(空)",
+                snap["cable"], snap["online"] or "(无)", obs["empty_episodes"])
+            self._save_lun_obs()
+            return
+
+        if prev == "empty":
+            dur = int(max(0.0, now - (self.lun_empty_since or now)))
+            self.lun_empty_since = None
+            obs["empty_open"] = 0
+            obs["last_recover_at"] = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now))
+            obs["last_empty_seconds"] = dur
+            obs["total_empty_seconds"] = int(obs.get("total_empty_seconds", 0)) + dur
+            obs["max_empty_seconds"] = max(int(obs.get("max_empty_seconds", 0)), dur)
+            logger.warning(
+                "介质层恢复：LUN 已重新绑定（本次为空 %ds，最长 %ds，累计 %ds / %d 次）",
+                dur, obs["max_empty_seconds"], obs["total_empty_seconds"],
+                obs["empty_episodes"])
+            self._save_lun_obs()
+            return
+
+        if st in ("absent", "unknown", "mismatch"):
+            logger.info("介质层: %s（%s）", st, snap.get("lun_detail", ""))
+
     def tick(self) -> None:
         # 定期重载配置（UI 改动免重启生效）
         now = time.time()
@@ -531,6 +731,13 @@ class UsbGuard(object):
             self.cfg_loaded_at = now
 
         snap = probe()
+
+        # 介质层观测（v0.3.1.101 只读版）：放在 enabled / Edit 闸之前——
+        # 观测无副作用，disabled 与 Edit 期间同样需要留证据（否则"观察几天"会漏样本）。
+        if not self._baseline_done:
+            self._baseline_done = True
+            self._ensure_lun_obs_baseline(snap, now)
+        self._observe_lun(snap, now)
 
         # 状态变化时留痕（web 日志里能直接看到链路抖动）
         if snap["state"] != self.last_state:
@@ -625,6 +832,18 @@ class UsbGuard(object):
             "state": snap["state"],
             "healthy": snap["healthy"],
             "gadget_ok": snap["gadget_ok"],
+            # 介质层（v0.3.1.101 只读观测）：只增字段，不改既有语义
+            "lun_state": snap.get("lun_state", ""),
+            "lun_detail": snap.get("lun_detail", ""),
+            "lun_obs": {
+                "empty_episodes": self.lun_obs.get("empty_episodes", 0),
+                "empty_open": self.lun_obs.get("empty_open", 0),
+                "last_empty_at": self.lun_obs.get("last_empty_at", ""),
+                "last_recover_at": self.lun_obs.get("last_recover_at", ""),
+                "last_empty_seconds": self.lun_obs.get("last_empty_seconds", 0),
+                "total_empty_seconds": self.lun_obs.get("total_empty_seconds", 0),
+                "max_empty_seconds": self.lun_obs.get("max_empty_seconds", 0),
+            },
             "fault_elapsed_seconds": round(elapsed, 1),
             "stages_done": sorted(self.stages_done),
             "breaker_open": self._breaker_open(_now),
@@ -636,7 +855,7 @@ class UsbGuard(object):
 
     def run_forever(self) -> None:
         interval = self.cfg["poll_interval_seconds"]
-        logger.info("USB Guard 启动（interval=%ds, DRY_RUN=%s, 判据: online + state==configured；"
+        logger.info("USB Guard 启动（interval=%ds, DRY_RUN=%s, 判据: online + state==configured + 介质层只读观测；"
                     "Edit 模式闸: %s）", interval, DRY_RUN, MODE_FILE)
         logger.info("配置: %s", json.dumps(self.cfg, ensure_ascii=False))
         while True:

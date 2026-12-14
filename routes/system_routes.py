@@ -19,6 +19,26 @@ _restart_verify_code = None
 _restart_verify_expire = 0.0
 _VERIFY_TTL = 300  # 秒
 
+# ── 重启/关机尝试的**文件**日志（v0.3.1.101 / M169）──
+# 2026-12-13 实证：点 Web 重启后 system journal 整段丢失（只剩 _UID=1000 的 748 条），
+# 连「请求到没到、shutdown 返回什么」都查不到，只能靠 panic 式推断。
+# 结论：发起型动作的证据不能只放 journald（M152 同一教训），必须同时落文件。
+_POWER_LOG = '/var/log/teslausb.log'
+
+
+def _log_power(kind: str, msg: str) -> None:
+    """把重启/关机尝试追加到文件日志；任何异常都吞掉（日志不能影响主流程）。"""
+    try:
+        line = '[%s] [POWER] %s: %s\n' % (
+            time.strftime('%Y-%m-%d %H:%M:%S'), kind, msg)
+        with open(_POWER_LOG, 'a', encoding='utf-8') as f:
+            f.write(line)
+            f.flush()
+            # 硬复位/断电会丢 page cache —— 关机卡死时的最后几条正是最关键的证据
+            os.fsync(f.fileno())
+    except Exception:
+        pass
+
 # 看门狗的外部重启请求文件（与 usb_guard.py 共用同一个路径与格式）
 _REBOOT_REQUEST_FILE = '/opt/radxa_data/teslausb/data/usb_guard_reboot_request.json'
 
@@ -56,15 +76,21 @@ def _run_shutdown(flag: str, delay: str = '+1'):
     最后只能去车里断电。教训：**发起型命令必须看返回码，输出不能丢**。
     """
     try:
+        _log_power('shutdown', '执行 sudo -n shutdown %s %s' % (flag, delay))
         r = subprocess.run(['sudo', '-n', 'shutdown', flag, delay],
                            capture_output=True, text=True, timeout=10)
     except subprocess.TimeoutExpired:
+        # 超时不等于没发起：systemd 可能已排程，只是命令在等 tty/utmp。如实记录原文。
+        _log_power('shutdown', '超时(10s)：无法判定是否已排程（flag=%s）' % flag)
         return False, '命令超时（10s）'
     except Exception as e:                                  # noqa: BLE001
+        _log_power('shutdown', '异常：%s' % e)
         return False, str(e)
     if r.returncode == 0:
+        _log_power('shutdown', 'rc=0 已排程：%s' % ((r.stdout or '').strip()[:300] or '(无输出)'))
         return True, ''
     msg = (r.stderr or r.stdout or '').strip()
+    _log_power('shutdown', 'rc=%d stderr=%s' % (r.returncode, msg[:300] or '(空)'))
     return False, msg[:200] or ('exit %d' % r.returncode)
 
 
@@ -181,14 +207,18 @@ def api_system_reboot():
         # 校验通过，单次有效
         _restart_verify_code = None
         _restart_verify_expire = 0.0
+        _log_power('reboot', '收到重启请求，验证码校验通过')
         ok, detail = _run_shutdown('-r')
         if ok:
+            _log_power('reboot', '接口返回 success（已排程，1 分钟后重启）')
             return jsonify({'success': True, 'message': '系统将在 1 分钟后重启'})
         # sudo 失败 → 降级到看门狗硬复位，保证「点了总有反应」（M151）
         if _request_reboot_via_watchdog('web: sudo shutdown 失败，降级硬复位；%s' % detail):
+            _log_power('reboot', 'sudo 失败(%s)，已写看门狗请求文件（约 25s 硬复位）' % detail)
             return jsonify({'success': True, 'fallback': True,
                             'message': '正常重启命令失败（%s），已改用看门狗硬复位，约 25 秒后生效'
                                        % detail})
+        _log_power('reboot', '失败：sudo 与看门狗兜底均不可用（%s）' % detail)
         return jsonify({'success': False,
                         'error': '重启失败：sudo 与看门狗兜底均不可用（%s）' % detail}), 500
     except Exception as e:
@@ -202,8 +232,10 @@ def api_system_shutdown():
         if _is_user_away():
             return jsonify({'success': False, 'error': '检测到您当前不在家，无法远程关机（请到家后操作）'}), 403
         # 关机没有安全兜底（硬复位 = 重启，不是关机），失败必须如实报错
+        _log_power('poweroff', '收到关机请求')
         ok, detail = _run_shutdown('-h')
         if ok:
+            _log_power('poweroff', '接口返回 success（已排程，1 分钟后关机）')
             return jsonify({'success': True, 'message': '系统将在 1 分钟后关机'})
         return jsonify({'success': False,
                         'error': '关机命令执行失败（检查 sudoers 是否允许 shutdown）: %s'
