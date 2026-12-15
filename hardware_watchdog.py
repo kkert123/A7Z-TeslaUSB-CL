@@ -51,14 +51,31 @@ STARTUP_GRACE_SECONDS = 30
 # 现象：点 Web 重启后 systemd 关机卡死 9.5 分钟，而本守护在收到 SIGTERM 的**瞬间**
 # 就 magic close 解除武装 → 卡死后没有任何东西能复位，只能去车里断电。
 # 改法：确认是「系统关机」时不再立即解除武装，而是 fork 一个脱离的子进程继续喂狗
-# SHUTDOWN_FEED_SECONDS，窗口结束后**停止喂狗且不写 magic close**：
-#   · 正常关机（实测 22s）在窗口内完成 → 内核下线；sunxi_wdt 在 reboot 时会
-#     disarm（watchdog_stop_on_reboot），所以不会把武装带进下一次启动、不会启动循环；
-#   · 关机卡死 → 窗口结束后 16s（驱动固定超时）硬件自动复位整机。
+# SHUTDOWN_FEED_SECONDS，窗口结束后**停止喂狗且不写 magic close**（留给硬件 16s 复位）。
+# 覆盖范围：systemd 停 unit 的阶段（子进程不在被停的 unit 里，KillMode=process）——
+# 该阶段若卡住，窗口结束 16s 后硬件自动复位整机。
+#
+# v0.3.1.104 / M173（2026-12-15 23:01 reboot 卡死 57min 实证）两处修正：
+#   · 子进程**不再 SIG_IGN**：systemd-shutdown 接管后 `broadcast_signal(SIGTERM)`
+#     会等所有进程退出，旧设计（忽略 SIGTERM 且活满 60s）让**每次正常重启多等 61s**；
+#     改为收到 SIGTERM 立即退出（那一刻 systemd-shutdown 已完成第一次 sync，
+#     余下 umount/reboot 由硬件 16s 倒计时接管；若走到 kernel_restart，则由内核
+#     命令行 `watchdog.stop_on_reboot=0` 保证 notifier 不再解除武装，见
+#     upgrade_service._ensure_kernel_watchdog_cmdline）。
+#   · 不能只靠本窗口：`sunxi_wdt` probe 调 `watchdog_stop_on_reboot()`，内核 5.15
+#     `watchdog_reboot_notifier` 在 SYS_RESTART(=SYS_DOWN) 时 `ops->stop()` 停掉
+#     硬件看门狗 → 一旦走到 reboot(2) 之后的阶段（device_shutdown / machine_restart
+#     (PSCI/ATF) / U-Boot）再挂死，硬件看门狗已被内核自己关掉、永远不会复位。
+#
 # 为什么不放宽超时：本机 `/sys/class/watchdog/watchdog0/` **没有** timeout/max_timeout
 # 属性，sunxi_wdt 的 WDT_MAX_TIMEOUT=16，WDIOC_SETTIMEOUT(>16) 必返 EINVAL ——
 # 那会静默退回 magic close，等于本特性从未生效（交叉审查指出，已实测确认属性缺失）。
 SHUTDOWN_FEED_SECONDS = 60
+
+
+def _exit_child(code: int = 0) -> None:
+    """子进程退出入口（类 os._exit；独立函数便于离线测试注入，不真杀测试进程）。"""
+    os._exit(code)
 
 
 # 关键服务列表（需监控）
@@ -351,23 +368,58 @@ class HardwareWatchdog:
             logger.info("已 fork 喂狗子进程 pid=%s，主进程立即退出以放行关机", pid)
             return True
         # ── 子进程 ──
-        # 先忽略信号：systemd-shutdown 末段会向所有剩余进程发 SIGTERM，
-        # 若不忽略，子进程会再次进入 handle_stop_signal → 再 fork 一代（审查指出）。
-        for _name in ("SIGTERM", "SIGINT", "SIGHUP"):
+        # 先立刻屏蔽继承来的 SIGTERM handler：fork 到安装本进程 handler 之间存在
+        # 极短窗口，若恰在此时收到 SIGTERM，会走进父进程的 handle_stop_signal
+        # 而再 fork 一代（交叉审查指出）。
+        _st = getattr(signal, "SIGTERM", None)
+        if _st is not None:
+            try:
+                signal.signal(_st, signal.SIG_IGN)
+            except (ValueError, OSError):
+                pass
+        self._shutdown_feeder_child_main()
+        _exit_child(0)
+
+    def _shutdown_feeder_child_main(self) -> None:
+        """关机喂狗子进程主体（fork 后在子进程内执行，v0.3.1.104 / M173 修订）。
+
+        SIGTERM 不再忽略：systemd-shutdown 在第一次 sync 之后会向所有剩余进程
+        broadcast SIGTERM —— 收到即停止喂狗并退出，把 16s 倒计时交还硬件
+        （同时解除旧设计让**每次正常重启多等 61s** 的阻塞，实测 23:01:06→23:02:07）。
+        SIGINT/SIGHUP 仍忽略：避免子进程再次进入 handle_stop_signal 又 fork 一代。
+        """
+        def _on_term(signum, _frame):
+            try:
+                logger.warning("喂狗子进程收到信号 %s：systemd-shutdown 已接管，"
+                               "停止喂狗并退出（由硬件看门狗 16s 倒计时接管）", signum)
+            except Exception:            # noqa: BLE001
+                pass
+            _exit_child(0)
+
+        _sig = getattr(signal, "SIGTERM", None)
+        if _sig is not None:
+            try:
+                signal.signal(_sig, _on_term)
+            except (ValueError, OSError):
+                pass
+        for _name in ("SIGINT", "SIGHUP"):
             _sig = getattr(signal, _name, None)
             if _sig is not None:
                 try:
                     signal.signal(_sig, signal.SIG_IGN)
                 except (ValueError, OSError):
                     pass
-        try:
-            os.setsid()
-        except OSError:
-            pass
+        setsid = getattr(os, "setsid", None)
+        if setsid is not None:
+            try:
+                setsid()
+            except OSError:
+                pass
         try:
             self._feed_loop(self.SHUTDOWN_FEED_SECONDS)
-            logger.warning("关机喂狗窗口结束，子进程退出且**不**解除武装"
-                           "（16s 后硬件复位；若关机已完成则无影响）")
+            logger.warning("关机喂狗窗口结束（%.0fs），子进程退出且**不**解除武装"
+                           "（若仍卡死，16s 后由硬件看门狗复位）",
+                           self.SHUTDOWN_FEED_SECONDS)
             # 硬复位会丢 page cache：把本次判断与日志刷盘，保证事后可查
             try:
                 os.sync()
@@ -375,7 +427,6 @@ class HardwareWatchdog:
                 pass
         except Exception:                # noqa: BLE001
             pass
-        os._exit(0)
 
     def feed_through_shutdown(self, signum) -> None:
         """关机期间继续喂狗；窗口结束后**不解除武装**，留给硬件兜底。"""

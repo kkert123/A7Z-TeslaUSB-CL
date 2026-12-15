@@ -1222,6 +1222,18 @@ JOURNALD_TUNING_DST = "/etc/systemd/journald.conf.d/99-a7z-tuning.conf"
 JOURNALD_MAIN_CONF = "/etc/systemd/journald.conf"
 JOURNALD_LEGACY_LIMITS = "/etc/systemd/journald.conf.d/99-a7z-limits.conf"
 
+# v0.3.1.104 / M173：reboot 路径的硬件看门狗兜底（2026-12-15 23:01 实证）
+# sunxi_wdt probe 调 watchdog_stop_on_reboot() → 内核 5.15 watchdog_core.c 注册
+# watchdog_reboot_notifier，收到 SYS_RESTART(=SYS_DOWN) 时 ops->stop() 停掉硬件看门狗。
+# 若随后卡在 device_shutdown / machine_restart(PSCI/ATF) / U-Boot，就再也没有任何复位源
+# （设备死了 56 分钟，只能去车里断电）。stop_on_reboot 默认 -1（采用驱动设定）、sysfs
+# 0444 只读，唯一覆盖方式 = 内核命令行 `watchdog.stop_on_reboot=0`：0 会清掉
+# WDOG_STOP_ON_REBOOT → 不注册 notifier → WDT 保持武装 → 挂死最迟 16s 硬件复位。
+KERNEL_WATCHDOG_CMDLINE_EXTRA = "watchdog.stop_on_reboot=0"
+KERNEL_CMDLINE_PATH = "/etc/kernel/cmdline"
+EXTLINUX_CONF_PATH = "/boot/extlinux/extlinux.conf"
+UBOOT_UPDATE_BIN = "/usr/sbin/u-boot-update"
+
 # v0.3.1.66（M106）：升级/开机后必须让**全部**本项目服务跑上新代码。
 # 这几个原先既不在升级后置钩子里、也不在启动期自愈里，于是会一直运行
 # 「已被删除的旧版本目录」中的代码（判据：`readlink /proc/<pid>/cwd`）——
@@ -1986,6 +1998,156 @@ def _ensure_logrotate_units():
     return None, ""
 
 
+def _kernel_cmdline_backup_dir():
+    root = os.path.join(config.DATA_DIR, "backup", "kernel-cmdline")
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    d = os.path.join(root, stamp)
+    n = 1
+    while os.path.exists(d):
+        d = os.path.join(root, "%s-%d" % (stamp, n))
+        n += 1
+    return d
+
+
+def _ensure_kernel_watchdog_cmdline():
+    """启动期幂等自愈（v0.3.1.104 / M173）——让 reboot() 之后硬件看门狗仍保持武装。
+
+    背景（2026-12-15 23:01 `reboot` 后 57 分钟无响应、只能断电，M173）：
+    `sunxi_wdt` probe 调 `watchdog_stop_on_reboot()`，内核据此注册 reboot notifier，
+    在 `SYS_RESTART`(= `SYS_DOWN`) 时调 `ops->stop()` 停掉硬件看门狗。于是若系统卡在
+    `reboot(2)` 之后的阶段（device_shutdown / machine_restart(ATF) / U-Boot），
+    没有任何东西能复位整机 —— 用户态喂狗窗口只能覆盖 systemd 关机前段。
+    内核命令行 `watchdog.stop_on_reboot=0` 会清掉该标志、不注册 notifier。
+
+    动作（仅当缺参时执行，幂等）：
+      1. 备份 /etc/kernel/cmdline 与 /boot/extlinux/extlinux.conf 到
+         `data/backup/kernel-cmdline/<ts>/`；
+      2. cmdline 末尾追加 `watchdog.stop_on_reboot=0`（已存在则只重建 extlinux）；
+      3. 跑 `/usr/sbin/u-boot-update`，**回读** extlinux.conf 的 append 行确认参数在；
+      4. 任一步失败恢复两个备份并返回 False（警告不阻断启动）。
+
+    返回 (ok, msg)：True 已处理 / None 无需处理 / False 失败。
+    """
+    token = KERNEL_WATCHDOG_CMDLINE_EXTRA
+    try:
+        if not os.path.isfile(KERNEL_CMDLINE_PATH):
+            return False, f"找不到 {KERNEL_CMDLINE_PATH}（静态启动参数未知，拒绝改动）"
+        with open(KERNEL_CMDLINE_PATH, "r", encoding="utf-8") as f:
+            cur = f.read()
+        cmd_has = token in cur.split()
+
+        ext_text = ""
+        if os.path.isfile(EXTLINUX_CONF_PATH):
+            try:
+                with open(EXTLINUX_CONF_PATH, "r", encoding="utf-8") as f:
+                    ext_text = f.read()
+            except OSError:
+                ext_text = ""
+
+        def _append_lines(text):
+            return [ln for ln in text.splitlines()
+                    if ln.strip().startswith("append ")]
+
+        old_appends = _append_lines(ext_text)
+        ext_has = bool(old_appends) and all(
+            token in ln.split() for ln in old_appends)
+        if cmd_has and ext_has:
+            return None, ""
+        if not os.path.isfile(UBOOT_UPDATE_BIN):
+            return False, f"缺少 {UBOOT_UPDATE_BIN}，无法重新生成 extlinux.conf"
+
+        old_tokens = set()
+        for ln in old_appends:
+            old_tokens.update(ln.split()[1:])
+
+        bdir = _kernel_cmdline_backup_dir()
+        os.makedirs(bdir, exist_ok=True)
+        cmd_bak = os.path.join(bdir, "cmdline")
+        ext_bak = os.path.join(bdir, "extlinux.conf")
+        shutil.copy2(KERNEL_CMDLINE_PATH, cmd_bak)
+        ext_existed = os.path.isfile(EXTLINUX_CONF_PATH)
+        if ext_existed:
+            shutil.copy2(EXTLINUX_CONF_PATH, ext_bak)
+
+        def _rollback():
+            """恢复两文件并**回读核对**；返回 False 表示恢复不完整（不得谎报已恢复）。"""
+            ok = True
+            try:
+                if os.path.isfile(cmd_bak):
+                    shutil.copy2(cmd_bak, KERNEL_CMDLINE_PATH)
+                    with open(KERNEL_CMDLINE_PATH, "rb") as f1, \
+                            open(cmd_bak, "rb") as f2:
+                        if f1.read() != f2.read():
+                            ok = False
+            except OSError:
+                ok = False
+            try:
+                if ext_existed and os.path.isfile(ext_bak):
+                    shutil.copy2(ext_bak, EXTLINUX_CONF_PATH)
+                    with open(EXTLINUX_CONF_PATH, "rb") as f1, \
+                            open(ext_bak, "rb") as f2:
+                        if f1.read() != f2.read():
+                            ok = False
+                elif not ext_existed and os.path.isfile(EXTLINUX_CONF_PATH):
+                    os.unlink(EXTLINUX_CONF_PATH)
+            except OSError:
+                ok = False
+            return ok
+
+        def _rb_msg():
+            return "" if _rollback() else (
+                "；⚠️ 自动回滚未完整生效，请手工核对备份 %s" % bdir)
+
+        if not cmd_has:
+            new_text = cur.rstrip("\r\n") + " " + token + "\n"
+            tmp = KERNEL_CMDLINE_PATH + ".tmp"
+            st = os.stat(KERNEL_CMDLINE_PATH)
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(new_text)
+                f.flush()
+                os.fsync(f.fileno())
+            os.chmod(tmp, st.st_mode & 0o777)
+            os.replace(tmp, KERNEL_CMDLINE_PATH)
+
+        # 注意：_run 可能抛 TimeoutExpired/OSError（不是返回非 0），此时 cmdline 已改，
+        # 必须在异常路径也回滚（v0.3.1.104 自审补）。
+        try:
+            rc, _o, err = _run([UBOOT_UPDATE_BIN], timeout=60)
+            if rc != 0:
+                return False, f"u-boot-update 失败: {err}" + _rb_msg()
+
+            # 回读最终产物：写进 cmdline ≠ 生成的 extlinux.conf 里真的有
+            try:
+                with open(EXTLINUX_CONF_PATH, "r", encoding="utf-8") as f:
+                    new_ext = f.read()
+            except OSError:
+                new_ext = ""
+            new_appends = _append_lines(new_ext)
+            new_tokens = set()
+            for ln in new_appends:
+                new_tokens.update(ln.split()[1:])
+            ok = bool(new_appends) and all(
+                token in ln.split() for ln in new_appends)
+            if not ok:
+                return False, (
+                    "u-boot-update 后 extlinux.conf 的 append 行仍不含 %s"
+                    "（检查 U_BOOT_PARAMETERS 来源）" % token) + _rb_msg()
+            # 旧参数不得被 u-boot-update 悄悄丢掉（实测设备 extlinux 有 cma=128M
+            # 而 /etc/kernel/cmdline 没有 —— 直接重生成会把它删掉，必须拦下）
+            missing = sorted(old_tokens - new_tokens)
+            if missing:
+                return False, (
+                    "u-boot-update 会丢弃原有启动参数 %s（cmdline 与 extlinux 不一致，"
+                    "拒绝自动改：先对齐 /etc/kernel/cmdline 再重试）"
+                    % " ".join(missing)) + _rb_msg()
+        except Exception as e:
+            return False, f"u-boot-update 执行异常: {e}" + _rb_msg()
+        return True, ("已把 %s 写入 %s 并重新生成 extlinux.conf（备份 %s）"
+                      % (token, KERNEL_CMDLINE_PATH, bdir))
+    except Exception as e:
+        return False, f"kernel cmdline 自愈异常: {e}"
+
+
 def startup_self_heal():
     """启动期幂等自愈（v0.3.1.56 / M75）——供 app.py 开机调用，补齐钩子自举缺口。
 
@@ -2015,6 +2177,8 @@ def startup_self_heal():
                _ensure_journald_prune_timer,
                # v0.3.1.102（M171）：每日按天轮转（含 net/shutdown-trace/kernel_live/auth_audit）
                _ensure_logrotate_units,
+               # v0.3.1.104（M173）：reboot 路径保持硬件看门狗武装（cmdline 参数，防再次死机）
+               _ensure_kernel_watchdog_cmdline,
                _refresh_project_services):
         try:
             ok, msg = fn()
