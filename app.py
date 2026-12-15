@@ -11,8 +11,7 @@ from app_state import state
 # ── 导入所有帮助函数 ──
 from utils.app_helpers import *
 # 显式导入下划线前缀的函数（from * 不导出 _xxx）
-from utils.app_helpers import (_stats_broadcaster, _log_broadcaster,
-                               _generate_thumbnail, start_broadcasters)
+from utils.app_helpers import start_broadcasters
 import video_service, sync_service, staging_service, cloud_archive_service, cloud_rclone_service
 
 # v0.3.1.66 / M106：后台广播线程由**入口显式启动**（不再靠模块导入副作用）。
@@ -118,16 +117,14 @@ if __name__ == '__main__':
     app.logger.setLevel(logging.DEBUG)
     app.logger.info("🚀 启动 TeslaUSB Web 服务...")
     
-    # ── 启动 SSE 广播器 ──
-    bg_stats = threading.Thread(target=_stats_broadcaster, daemon=True, name="sse-stats")
-    bg_stats.start()
-    app.logger.info("SSE 统计广播器已启动")
-    
-    # ── 启动日志广播器 ──
-    bg_logs = threading.Thread(target=_log_broadcaster, daemon=True, name="sse-logs")
-    bg_logs.start()
-    app.logger.info("SSE 日志广播器已启动")
-    
+    # ── SSE 广播器 ──
+    # v0.3.1.102：不再在这里重复起线程 —— 模块顶部的 start_broadcasters()
+    # 已经启动 stats 与 log 两个广播器。此处再起会形成双份：
+    #   2 个 stats 线程每 5s 各写一次 traffic_stats.json；
+    #   2 个常驻 `journalctl -f` 子进程各持一份 journal fd（实测 PID 747/807），
+    #   导致已 unlink 的 .journal~ inode 被长期钉住、空间无法回收。
+    app.logger.info("SSE 广播器已由 start_broadcasters() 启动（不重复起线程）")
+
     # ── 初始化上传调度器 ──
     from config import SENTRY_CLIPS_PATH, DATA_DIR
     from upload_scheduler import UploadScheduler

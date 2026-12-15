@@ -387,6 +387,52 @@ class TestPruneTilde(_TmpRoot):
         self.assertEqual(len(rep["skipped_budget"]), 2, "其余记入「预算用尽」")
         self.assertEqual(sum(os.path.exists(f) for f in files), 2)
 
+    # ── v0.3.1.102（M171）：持有者分类 ────────────────────────────────
+    def test_reader_held_deleted_and_report_deferred(self):
+        """只读读者（journalctl）持有不应阻止删除；空间记 deferred，不谎报已回收。"""
+        old = self._mk("system@reader.journal~", 10, size=2048)
+        st = os.stat(old)
+        orig = jh._snapshot_open_inodes
+        jh._snapshot_open_inodes = lambda: {
+            (st.st_dev, st.st_ino): {"journalctl"}}
+        try:
+            rep = self._with([], lambda: jh.prune_tilde(keep_days=3, dry_run=False))
+        finally:
+            jh._snapshot_open_inodes = orig
+        self.assertFalse(os.path.exists(old), "读者持有允许 unlink（名字立即消失）")
+        self.assertEqual(rep["deleted"], [old])
+        self.assertEqual(rep["deleted_reader_held"], [old])
+        self.assertEqual(rep["deferred_bytes"], 2048)
+        self.assertEqual(rep["skipped_held"], [])
+
+    def test_journald_held_skipped(self):
+        """systemd-journald 持有必须跳过（rotate 中，unlink 会破坏 rename）。"""
+        old = self._mk("system@jd.journal~", 10)
+        st = os.stat(old)
+        orig = jh._snapshot_open_inodes
+        jh._snapshot_open_inodes = lambda: {
+            (st.st_dev, st.st_ino): {"systemd-journal", "journalctl"}}
+        try:
+            rep = self._with([], lambda: jh.prune_tilde(keep_days=3, dry_run=False))
+        finally:
+            jh._snapshot_open_inodes = orig
+        self.assertTrue(os.path.exists(old), "journald 持有不得删除")
+        self.assertEqual(rep["skipped_held"], [old])
+        self.assertEqual(rep["deleted"], [])
+
+    def test_unknown_holder_conservative_skip(self):
+        """comm 读取失败记为 '?' 的未知持有者必须保守跳过，不得误删 journald 文件。"""
+        old = self._mk("system@unknown.journal~", 10)
+        st = os.stat(old)
+        orig = jh._snapshot_open_inodes
+        jh._snapshot_open_inodes = lambda: {(st.st_dev, st.st_ino): {"?"}}
+        try:
+            rep = self._with([], lambda: jh.prune_tilde(keep_days=3, dry_run=False))
+        finally:
+            jh._snapshot_open_inodes = orig
+        self.assertTrue(os.path.exists(old))
+        self.assertEqual(rep["skipped_held"], [old])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

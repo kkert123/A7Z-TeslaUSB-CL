@@ -7,8 +7,9 @@ A7Z TeslaUSB 持久化内核日志捕获器
 目的
 ----
 在 Radxa Cubie A7Z（Debian 11）上，把内核日志**持久化**写到 SD 卡的
-``/opt/radxa_data/teslausb/data/kernel_live.log``，并做 5MB 单文件轮转
-（保留 ``kernel_live.log`` 与 ``kernel_live.log.1`` 两份）。
+``/opt/radxa_data/teslausb/data/kernel_live.log``。文件轮转自 v0.3.1.102 起
+统一交 ``utils/log_rotator.py``（按天切分 + 延迟压缩），本脚本不再自行
+改名/重开句柄。
 
 为什么直接用 /dev/kmsg，而不用 journalctl
 -----------------------------------------
@@ -23,9 +24,9 @@ journald 对**那一次启动的 kernel transport 丢了**（该 boot 只有 use
 
 轮转策略
 --------
-- 写前检查当前 ``kernel_live.log`` 大小，``>= 5MB`` 时把旧文件 ``os.replace`` 成
-  ``kernel_live.log.1``（覆盖上一轮的 .1），始终只保留最新两份。
-- 内核消息量通常很小，5MB/2 份对 SD 卡写入压力可忽略。
+- v0.3.1.102 起由 ``utils/log_rotator.py`` 统一按天轮转（copy+truncate）；
+  本进程以 ``open(LOG_FILE, "ab")`` 追加写，外部 truncate 后写入自动回到文件头。
+- 不再使用 ``os.replace`` 自轮转，因此不存在旧 fd 指向已改名 inode 的问题。
 
 健壮性（常驻服务关键点）
 ------------------------
@@ -55,15 +56,10 @@ import time
 KMSG = "/dev/kmsg"
 DATA_DIR = "/opt/radxa_data/teslausb/data"
 LOG_FILE = DATA_DIR + "/kernel_live.log"
-MAX_BYTES = 5 * 1024 * 1024      # 单文件上限 5MB
-KEEP_FILES = 2                   # 保留 kernel_live.log + .1
 
 # 每次 read 最多取 8KB；/dev/kmsg 一条记录即一次 read 返回。
 READ_CHUNK = 8192
 POLL_TIMEOUT = 1.0               # select 轮询超时（秒）
-# v0.3.1.98（M160）：轮转检查周期。不能每条都 stat（内核日志高峰时每秒几十条），
-# 也不能只在开机检查一次 —— 那正是 43.8MB 从不轮转的原因。
-ROTATE_CHECK_S = 30.0
 
 # ── 日志（仅 INFO 启动信息，运行时不在每行刷 logging 避免刷屏） ──
 logging.basicConfig(
@@ -162,27 +158,6 @@ class BootClock:
         return self._anchor_wall + (usec / 1_000_000.0)
 
 
-def maybe_rotate():
-    """写前检查并轮转：>= MAX_BYTES 时把 .log 覆盖成 .log.1。
-
-    返回 True 表示**确实发生了轮转** —— 调用方必须据此重开写句柄。
-    否则 ``os.replace`` 之后旧 fd 仍指向被改名的 inode，继续写会全部落进
-    ``.1``，而 ``kernel_live.log`` 从此不再增长（实测就是 43.8MB 卡着不动）。
-    """
-    try:
-        if os.path.getsize(LOG_FILE) >= MAX_BYTES:
-            os.replace(LOG_FILE, LOG_FILE + ".1")
-            log.info("轮转：%s -> %s", LOG_FILE, LOG_FILE + ".1")
-            return True
-        return False
-    except FileNotFoundError:
-        # 文件还不存在，无需轮转
-        return False
-    except OSError as e:
-        log.warning("轮转检查失败（继续）: %s", e)
-        return False
-
-
 def open_kmsg():
     """以非阻塞只读打开 /dev/kmsg，返回 fd。"""
     return os.open(KMSG, os.O_RDONLY | os.O_NONBLOCK)
@@ -193,13 +168,12 @@ def run(dry_run):
     if not dry_run:
         ensure_data_dir()
 
-    log.info("目标: %s 上限: %d bytes (dry_run=%s)",
-             LOG_FILE, MAX_BYTES, dry_run)
+    log.info("目标: %s（按天轮转交 log_rotator，dry_run=%s）",
+             LOG_FILE, dry_run)
 
     fd = None
     out = None
     clock = BootClock()
-    last_rotate_check = 0.0
     try:
         if not dry_run:
             fd = open_kmsg()
@@ -281,24 +255,6 @@ def run(dry_run):
                     sys.stdout.buffer.write(out_line)
                     sys.stdout.buffer.flush()
                 else:
-                    # 周期检查轮转（v0.3.1.98）：真的轮转了就必须重开句柄，
-                    # 否则旧 fd 继续写进已被改名的 .1，主文件永远不再增长。
-                    if mono_now - last_rotate_check >= ROTATE_CHECK_S:
-                        last_rotate_check = mono_now
-                        if maybe_rotate():
-                            try:
-                                out.close()
-                            except OSError:
-                                pass
-                            try:
-                                out = open(LOG_FILE, "ab")
-                                log.info("已重开写句柄: %s", LOG_FILE)
-                            except OSError as e:
-                                # 就地降级，**不 raise**：抛出去会让 main() 重开 kmsg，
-                                # 从头回放整个 ring buffer（重复写最多 8MB），
-                                # 磁盘仍满时还形成 2s 一次的无限重试。
-                                log.error("重开写句柄失败（下轮重试）: %s", e)
-                                out = None
                     if out is None:
                         try:
                             out = open(LOG_FILE, "ab")

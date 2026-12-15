@@ -19,6 +19,7 @@
     整体重写，任何不在 dataclass 里的字段都会被下一次 save_config() 抹掉。
 """
 import copy
+import gzip
 import hashlib
 import hmac
 import ipaddress
@@ -807,32 +808,11 @@ def has_local_key() -> bool:
 # ══════════════════════════════════════════════════════════════════════
 # 审计
 # ══════════════════════════════════════════════════════════════════════
-AUDIT_MAX_BYTES = 1024 * 1024   # 1MB
-AUDIT_KEEP = 3                  # 保留 3 份历史
-
-
-def _rotate_audit_if_needed() -> None:
-    """审计日志轮转（DATA_DIR 不在 utils/log_rotator 的 /var/log 清单内，就地处理）。"""
-    try:
-        if os.path.getsize(AUDIT_FILE) < AUDIT_MAX_BYTES:
-            return
-    except OSError:
-        return
-    try:
-        for i in range(AUDIT_KEEP - 1, 0, -1):
-            src = "%s.%d" % (AUDIT_FILE, i)
-            dst = "%s.%d" % (AUDIT_FILE, i + 1)
-            if os.path.exists(src):
-                os.replace(src, dst)
-        os.replace(AUDIT_FILE, AUDIT_FILE + ".1")
-    except OSError:
-        pass
-
-
+# v0.3.1.102（M171）：审计日志轮转已统一交给 utils/log_rotator.py（按天 + 延迟压缩）；
+# 这里不再做 1MB×3 就地轮转（写入始终 O_APPEND 打开，external truncate 安全）。
 def audit(event: str, **fields: Any) -> None:
     """JSONL 审计。**禁止**记录验证码/密码/SMTP 密码。"""
     try:
-        _rotate_audit_if_needed()
         rec = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime()), "event": event}
         rec.update(fields)
         line = json.dumps(rec, ensure_ascii=False) + "\n"
@@ -847,11 +827,45 @@ def audit(event: str, **fields: Any) -> None:
 
 
 def recent_audit(limit: int = 10) -> List[Dict[str, Any]]:
+    """最近 limit 条审计；活跃文件不足时从按天归档（含 .gz）向前补。
+
+    v0.3.1.102（M171）：日志轮转改为按天切分后，每日轮转后活跃文件为空，
+    只读活跃文件会让系统页「最近审计」消失；这里按文件名倒序读归档补足。
+    """
+    lines = []
     try:
-        with open(AUDIT_FILE, "r", encoding="utf-8") as f:
+        with open(AUDIT_FILE, "r", encoding="utf-8", errors="replace") as f:
             lines = f.readlines()[-limit:]
     except OSError:
-        return []
+        lines = []
+    if len(lines) < limit:
+        d = os.path.dirname(AUDIT_FILE) or "."
+        base = os.path.basename(AUDIT_FILE)
+        try:
+            archives = [os.path.join(d, n) for n in os.listdir(d)
+                        if n.startswith(base + "-")]
+        except OSError:
+            archives = []
+        archives.sort(reverse=True)          # 文件名含日期/时间，倒序=最新在前
+        older = []
+        for p in archives:
+            need = limit - len(lines) - len(older)
+            if need <= 0:
+                break
+            try:
+                if p.endswith(".gz"):
+                    with gzip.open(p, "rt", encoding="utf-8",
+                                   errors="replace") as f:
+                        chunk = f.readlines()
+                else:
+                    with open(p, "r", encoding="utf-8",
+                              errors="replace") as f:
+                        chunk = f.readlines()
+                if chunk:
+                    older = chunk[-need:] + older
+            except (OSError, EOFError):
+                continue
+        lines = older + lines
     out = []
     for ln in lines:
         try:

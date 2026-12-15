@@ -14,11 +14,7 @@
 
 LOG=/var/log/shutdown-trace.log
 MAX_ROUNDS=150          # 150 × 2s = 5 分钟（systemctl 自身耗时会让实际更长）
-ROTATE_BYTES=2097152    # 2MB
-
-if [ -f "$LOG" ] && [ "$(stat -c%s "$LOG" 2>/dev/null || echo 0)" -ge "$ROTATE_BYTES" ]; then
-    mv -f "$LOG" "$LOG.1" 2>/dev/null || true
-fi
+# v0.3.1.102（M171）：不再在此 mv .1 轮转 —— 统一交 utils/log_rotator.py 按天切分
 
 printf '%s | === trace start (boot %s) ===\n' "$(date '+%Y-%m-%d %H:%M:%S')" \
     "$(cat /proc/sys/kernel/random/boot_id 2>/dev/null | cut -c1-8)" >> "$LOG"

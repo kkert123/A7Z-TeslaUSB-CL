@@ -1209,10 +1209,18 @@ JPRUNE_SVC = "teslausb-journald-prune.service"
 JPRUNE_TIMER = "teslausb-journald-prune.timer"
 JPRUNE_SVC_DST = "/etc/systemd/system/" + JPRUNE_SVC
 JPRUNE_TIMER_DST = "/etc/systemd/system/" + JPRUNE_TIMER
+# v0.3.1.102（M171）：日志按天轮转单元（此前只在设备上，不在仓库/白名单）
+LOGROTATE_SVC = "teslausb-logrotate.service"
+LOGROTATE_TIMER = "teslausb-logrotate.timer"
+LOGROTATE_SVC_DST = "/etc/systemd/system/" + LOGROTATE_SVC
+LOGROTATE_TIMER_DST = "/etc/systemd/system/" + LOGROTATE_TIMER
 # 注意文件名要排在既有的 `99-a7z-limits.conf` **之后**：journald 的 drop-in 按
 # 文件名字典序生效，后者覆盖前者。't' > 'l'，所以 99-a7z-tuning.conf 的
 # SystemMaxFileSize=16M 能盖住 limits 里的 64M（2026-12-10 真机核对发现）。
 JOURNALD_TUNING_DST = "/etc/systemd/journald.conf.d/99-a7z-tuning.conf"
+# v0.3.1.102（M171）：配置收敛目标——主配置旧键与手工 limits drop-in
+JOURNALD_MAIN_CONF = "/etc/systemd/journald.conf"
+JOURNALD_LEGACY_LIMITS = "/etc/systemd/journald.conf.d/99-a7z-limits.conf"
 
 # v0.3.1.66（M106）：升级/开机后必须让**全部**本项目服务跑上新代码。
 # 这几个原先既不在升级后置钩子里、也不在启动期自愈里，于是会一直运行
@@ -1504,8 +1512,136 @@ def _refresh_project_services():
     return None, ""
 
 
+def _journald_backup_dir():
+    root = os.path.join(config.DATA_DIR, "backup", "journald-config")
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    d = os.path.join(root, stamp)
+    n = 1
+    while os.path.exists(d):
+        d = os.path.join(root, "%s-%d" % (stamp, n))
+        n += 1
+    return d
+
+
+def _migrate_journald_legacy():
+    """把 journald 配置收敛到单一权威 drop-in（v0.3.1.102 / M171）。
+
+    现状（12-15 实测）三处重复键互相打架：
+      · /etc/systemd/journald.conf 的 SystemMaxUse=1G（v74 手工脚本 ops/journald-limit.sh 留下）
+      · /etc/systemd/journald.conf.d/99-a7z-limits.conf 的 600M/64M（同脚本手工产物）
+      · /etc/systemd/journald.conf.d/99-a7z-tuning.conf 的 600M/16M（代码写入，实际生效）
+
+    动作（仅当检测到旧配置时执行，幂等）：
+      1. 备份原文件到 data/backup/journald-config/<ts>/
+      2. 注释主配置里与 canonical drop-in 同名的生效键（其它键原样保留）
+      3. 99-a7z-limits.conf **仅当只含这 3 个已知键** 时移入备份目录并移除；
+         含未知键则拒绝迁移并报错（绝不静默删用户配置）
+
+    返回 (changed, msg, backups)；backups 是 [(dst, bak)] 供校验失败时回滚。
+    """
+    changed = False
+    backups = []
+    main_path = JOURNALD_MAIN_CONF
+    limits_path = JOURNALD_LEGACY_LIMITS
+    try:
+        main_text = None
+        if os.path.isfile(main_path):
+            with open(main_path, "r", encoding="utf-8") as f:
+                main_text = f.read()
+
+        limits_exists = os.path.isfile(limits_path)
+        limits_unknown = []
+        if limits_exists:
+            with open(limits_path, "r", encoding="utf-8") as f:
+                lim_text = f.read()
+            allowed = ("SyncIntervalSec", "SystemMaxFileSize", "SystemMaxUse")
+            for line in lim_text.splitlines():
+                s = line.strip()
+                if not s or s.startswith("#") or s.startswith(";") or s.startswith("["):
+                    continue
+                if "=" not in s:
+                    limits_unknown.append(s[:40])
+                    continue
+                k = s.split("=", 1)[0].strip()
+                if k not in allowed:
+                    limits_unknown.append(k)
+            if limits_unknown:
+                return False, (
+                    "99-a7z-limits.conf 含未知配置项 %s，拒绝迁移（保留原文件）"
+                    % ",".join(limits_unknown[:5])), backups
+
+        main_new = None
+        if main_text is not None:
+            out_lines = []
+            for line in main_text.splitlines(keepends=True):
+                s = line.lstrip()
+                if re.match(r"^(SyncIntervalSec|SystemMaxFileSize|SystemMaxUse)\s*=", s):
+                    out_lines.append(
+                        "# [v0.3.1.102 已迁移到 99-a7z-tuning.conf] " + s)
+                    changed = True
+                else:
+                    out_lines.append(line)
+            main_new = "".join(out_lines)
+            if main_new == main_text:
+                main_new = None
+
+        if main_new is None and not limits_exists:
+            return False, "", backups
+
+        # 先备份成功，再动任何文件
+        bdir = _journald_backup_dir()
+        os.makedirs(bdir, exist_ok=True)
+        if main_new is not None:
+            mbak = os.path.join(bdir, "journald.conf")
+            shutil.copy2(main_path, mbak)
+            backups.append((main_path, mbak))
+        if limits_exists:
+            lbak = os.path.join(bdir, "99-a7z-limits.conf")
+            shutil.copy2(limits_path, lbak)
+            backups.append((limits_path, lbak))
+
+        if main_new is not None:
+            st = os.stat(main_path)
+            tmp = main_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(main_new)
+                f.flush()
+                os.fsync(f.fileno())
+            os.chmod(tmp, st.st_mode & 0o777)
+            os.replace(tmp, main_path)
+
+        if limits_exists:
+            os.unlink(limits_path)
+
+        return True, "已收敛 journald 配置（备份 %s）" % bdir, backups
+    except OSError as e:
+        # 尽力回滚已改部分
+        _restore_journald_backups(backups)
+        return False, "journald 配置收敛失败: %s" % e, backups
+
+
+def _restore_journald_backups(backups):
+    for dst, bak in backups or []:
+        try:
+            if os.path.isfile(bak):
+                shutil.copy2(bak, dst)
+        except OSError:
+            pass
+
+
+def _restore_journald_tuning(old_text, existed):
+    try:
+        if existed:
+            with open(JOURNALD_TUNING_DST, "w", encoding="utf-8") as f:
+                f.write(old_text)
+        elif os.path.isfile(JOURNALD_TUNING_DST):
+            os.unlink(JOURNALD_TUNING_DST)
+    except OSError:
+        pass
+
+
 def _ensure_journald_tuning():
-    """启动期幂等自愈（v0.3.1.96 / 方案 J3+J4）——写 journald 参数 drop-in。
+    """启动期幂等自愈（v0.3.1.96 / 方案 J3+J4，v0.3.1.102 收敛重复键）——写 journald 参数 drop-in。
 
     背景（2026-12-04 事故）：硬复位打断 journal 写入 → `system.journal` 损坏 →
     下次启动新建失败 → `system_journal` 句柄 NULL → 静默丢全部 `_UID=0` 日志。
@@ -1514,36 +1650,36 @@ def _ensure_journald_tuning():
       · SyncIntervalSec=30s   默认 5min → 缩短 10 倍（每 30s 一次 fsync，
                               按当前日志量负担可忽略）
       · SystemMaxFileSize=16M 默认（本项目此前设 64M）→ 16M，损坏最多丢 16M
+      · SystemMaxUse=600M     总量上限（唯一来源）
 
-    只在内容变化时写 + restart journald（约 1s 短暂停写）。
-    总量上限（SystemMaxUse=600M）由既有 drop-in 负责，本文件**不重复设置**，
-    避免两个文件对同一参数各说一套。
+    v0.3.1.102（M171）：顺带把主配置里 `/etc/systemd/journald.conf` 的
+    SystemMaxUse=1G 与手工 drop-in `99-a7z-limits.conf`（600M/64M）收敛掉，
+    并校验最终合并值；校验失败回滚备份并恢复原配置。
 
     返回 (ok, msg)：True 已处理 / None 无需处理 / False 失败（警告不阻断）。
     """
     want = (
         "[Journal]\n"
-        "# A7Z v0.3.1.97（2026-12-04 journald 静默停写事故后新增）\n"
+        "# A7Z v0.3.1.102（2026-12-04 journald 静默停写事故后新增）\n"
+        "# 本文件是 journald 参数的**唯一权威来源**；主配置与 99-a7z-limits.conf 的\n"
+        "# 同名旧键已由 _ensure_journald_tuning 迁移注释/移除（M171）。\n"
         "# 默认 5min；缩到 30s，把「复位瞬间未落盘窗口」缩短 10 倍\n"
         "SyncIntervalSec=30s\n"
-        "# 单文件 64M -> 16M：损坏时最多丢 16M（本文件排在 99-a7z-limits.conf 之后，\n"
-        "# 字典序 t > l，因此**有意覆盖**其中可能存在的 64M）\n"
+        "# 单文件 64M -> 16M：损坏时最多丢 16M\n"
         "SystemMaxFileSize=16M\n"
-        "# 总量上限由**本文件**负责（v0.3.1.97 / M159）：ops/journald-limit.sh 写的\n"
-        "# 99-a7z-limits.conf 既不随包、也没有任何代码创建它，全新设备上根本不存在，\n"
-        "# 旧注释「总量由 limits 负责」在那种设备上是假的\n"
         "SystemMaxUse=600M\n"
     )
     try:
+        had_tuning = os.path.isfile(JOURNALD_TUNING_DST)
         have = ""
-        if os.path.isfile(JOURNALD_TUNING_DST):
+        if had_tuning:
             try:
                 with open(JOURNALD_TUNING_DST, "r", encoding="utf-8") as f:
                     have = f.read()
             except OSError:
                 have = ""
-        changed = (have != want)
-        if changed:
+        tuned_changed = (have != want)
+        if tuned_changed:
             d = os.path.dirname(JOURNALD_TUNING_DST)
             os.makedirs(d, exist_ok=True)
             tmp = JOURNALD_TUNING_DST + ".tmp"
@@ -1553,10 +1689,35 @@ def _ensure_journald_tuning():
                 os.fsync(f.fileno())
             os.chmod(tmp, 0o644)
             os.replace(tmp, JOURNALD_TUNING_DST)
-            rc, _o, err = _run(["systemctl", "restart", "systemd-journald"],
-                               timeout=25)
+
+        mig_changed, mig_msg, backups = _migrate_journald_legacy()
+
+        def _rollback():
+            _restore_journald_backups(backups)
+            if tuned_changed:
+                _restore_journald_tuning(have, had_tuning)
+            try:
+                _run(["systemctl", "restart", "systemd-journald"], timeout=25)
+            except Exception:
+                pass
+
+        # 迁移失败（含含未知键拒绝/OSError）必须按失败处理，不能靠子串猜
+        if not mig_changed and mig_msg:
+            if tuned_changed:
+                _rollback()
+            return False, mig_msg
+
+        if tuned_changed or mig_changed:
+            try:
+                rc, _o, err = _run(["systemctl", "restart", "systemd-journald"],
+                                   timeout=25)
+            except Exception as e:
+                _rollback()
+                return False, "重启 journald 异常（已回滚）: %s" % e
             if rc != 0:
-                return False, f"写入 {JOURNALD_TUNING_DST} 但重启 journald 失败: {err}"
+                _rollback()
+                return False, ("写入 journald 配置但重启 journald 失败: %s"
+                               % err)
 
         # 回读**最终合并值**：写完不算数，被后续 drop-in 覆盖才算白干
         # （2026-12-10 真机就是 50-a7z-tuning.conf 被 99-a7z-limits.conf 覆盖）。
@@ -1576,12 +1737,22 @@ def _ensure_journald_tuning():
             if eff.get(k) != v:
                 bad.append("%s=%s(期望 %s)" % (k, eff.get(k), v))
         if bad:
+            if mig_changed or tuned_changed:
+                _rollback()
+                return False, ("journald 调优未生效（%s），已回滚旧配置"
+                               % ", ".join(bad))
             return False, ("journald 调优未生效（被其它 drop-in 覆盖？实际值：%s）"
                            % ", ".join(bad))
-        if not changed:
+        if not tuned_changed and not mig_changed:
             return None, ""
-        return True, ("已写入 journald 调优并重启（生效值 SyncIntervalSec=30s / "
-                      "SystemMaxFileSize=16M / SystemMaxUse=600M）")
+        parts = []
+        if tuned_changed:
+            parts.append("写入 99-a7z-tuning.conf")
+        if mig_msg:
+            parts.append(mig_msg)
+        return True, ("journald 配置已收敛并重启（%s；生效值 SyncIntervalSec=30s / "
+                      "SystemMaxFileSize=16M / SystemMaxUse=600M）"
+                      % "；".join(parts))
     except Exception as e:
         return False, f"journald 调优异常: {e}"
 
@@ -1749,6 +1920,68 @@ def _ensure_journald_prune_timer():
     return None, ""
 
 
+def _ensure_logrotate_units():
+    """启动期幂等自愈（v0.3.1.102 / M171）—— 安装并启用日志按天轮转 timer。
+
+    此前 logrotate 的 service/timer 只存在于设备、仓库里只有脚本本身，也不在
+    MANAGED_FILES；清理或换机即丢失（M45）。现随包分发，由本钩子安装/启用。
+    首次安装或单元内容变化时立即跑一次轮转（把旧编号归档迁入按天命名）。
+    """
+    base = os.path.join(os.path.dirname(os.path.abspath(__file__)), "services")
+    touched = False
+    for name, dst in ((LOGROTATE_SVC, LOGROTATE_SVC_DST),
+                      (LOGROTATE_TIMER, LOGROTATE_TIMER_DST)):
+        src = os.path.join(base, name)
+        if not os.path.isfile(src):
+            return False, f"单元源文件缺失: {src}"
+        try:
+            with open(src, "r", encoding="utf-8") as f:
+                want = f.read()
+            have = ""
+            if os.path.isfile(dst):
+                try:
+                    with open(dst, "r", encoding="utf-8") as f:
+                        have = f.read()
+                except OSError:
+                    have = ""
+            if have == want:
+                continue
+            tmp = "/tmp/" + name
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(want)
+            os.chmod(tmp, 0o644)
+            rc, _o, err = _run(["cp", "-f", tmp, dst], timeout=30)
+            if rc != 0:
+                return False, f"安装 {name} 失败: {err}"
+            touched = True
+        except OSError as e:
+            return False, f"安装 {name} 异常: {e}"
+
+    if touched:
+        _run(["systemctl", "daemon-reload"], timeout=30)
+
+    rc, out, _e = _run(["systemctl", "is-enabled", LOGROTATE_TIMER], timeout=15)
+    enabled = (out or "").strip().startswith("enabled")
+    if not enabled:
+        rc2, _o, err = _run(["systemctl", "enable", "--now", LOGROTATE_TIMER],
+                            timeout=40)
+        if rc2 != 0:
+            return False, f"enable {LOGROTATE_TIMER} 失败: {err}"
+        rc3, _o3, err3 = _run(
+            ["systemctl", "start", "--no-block", LOGROTATE_SVC], timeout=15)
+        if rc3 != 0:
+            return False, f"启动 {LOGROTATE_SVC} 失败: {err3}"
+        return True, f"已安装并启用 {LOGROTATE_TIMER}（并提交一次按天轮转）"
+    if touched:
+        _run(["systemctl", "start", LOGROTATE_TIMER], timeout=30)
+        rc3, _o3, err3 = _run(
+            ["systemctl", "start", "--no-block", LOGROTATE_SVC], timeout=15)
+        if rc3 != 0:
+            return False, f"启动 {LOGROTATE_SVC} 失败: {err3}"
+        return True, f"已更新 {LOGROTATE_TIMER} 并提交一次按天轮转"
+    return None, ""
+
+
 def startup_self_heal():
     """启动期幂等自愈（v0.3.1.56 / M75）——供 app.py 开机调用，补齐钩子自举缺口。
 
@@ -1776,6 +2009,8 @@ def startup_self_heal():
                _ensure_journald_tuning, _ensure_journald_heal_service,
                # v0.3.1.98（J5）：清理 rotate 中断残留的 .journal~（每日 timer）
                _ensure_journald_prune_timer,
+               # v0.3.1.102（M171）：每日按天轮转（含 net/shutdown-trace/kernel_live/auth_audit）
+               _ensure_logrotate_units,
                _refresh_project_services):
         try:
             ok, msg = fn()

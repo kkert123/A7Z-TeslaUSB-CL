@@ -1,0 +1,13 @@
+[Unit]
+Description=TeslaUSB A7Z 每日日志轮转定时器
+Documentation=https://github.com/kkert123/A7Z-TeslaUSB-CL
+
+[Timer]
+# 每日 00:00 后随机延迟 5 分钟；错过（没上电）开机补跑
+OnCalendar=*-*-* 00:00:00
+RandomizedDelaySec=300
+Persistent=true
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

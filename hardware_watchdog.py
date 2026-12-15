@@ -129,7 +129,7 @@ NET_PUSH_MERGE_S = 900
 NET_PUSH_STATE_FILE = "/opt/radxa_data/teslausb/data/net_push_state.json"
 NET_PUSH_CFG_TTL_S = 60                 # 配置缓存 60s（别每 5s 读一次 JSON）
 NET_DIAG_LOG = "/var/log/teslausb-net.log"
-NET_DIAG_LOG_MAX = 2 * 1024 * 1024      # 2MB × 2 轮转
+# v0.3.1.102（M171）：不再在这里做 2MB×2 轮转 —— 统一交 log_rotator 按天切分
 NET_DIAG_MIN_INTERVAL_S = 60            # 同结果明细最小间隔
 SENTRY_CONFIG_FILE_WD = "/opt/radxa_data/teslausb/config/sentry.json"
 
@@ -639,7 +639,7 @@ class HardwareWatchdog:
             logger.warning("推送状态写入失败（不阻塞推送）: %s", e)
 
     def _log_net_probe_fail(self, details) -> None:
-        """三目标全挂 → 追加一条明细到文件日志（限速 + 2MB×2 轮转）。
+        """三目标全挂 → 追加一条明细到文件日志（限速；轮转交 log_rotator 按天）。
 
         `dry_run`（`--check` 单次诊断）下不写：该模式的契约是**只读**，
         运维排障不该顺手改任何落盘状态（M161 教训的同一约束）。
@@ -665,11 +665,6 @@ class HardwareWatchdog:
                     int(ctx.get("invalid") or 0),
                     " ; ".join(details) or "-"))
         try:
-            try:
-                if os.path.getsize(NET_DIAG_LOG) > NET_DIAG_LOG_MAX:
-                    os.replace(NET_DIAG_LOG, NET_DIAG_LOG + ".1")
-            except OSError:
-                pass
             with open(NET_DIAG_LOG, "a", encoding="utf-8") as f:
                 f.write(line)
                 f.flush()

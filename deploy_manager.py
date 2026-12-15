@@ -228,6 +228,10 @@ class Config:
         "services/teslausb-journald-heal.service",
         "services/teslausb-journald-prune.service",
         "services/teslausb-journald-prune.timer",
+        # v0.3.1.102（M171）：日志轮转单元此前只在设备上存在、不在仓库/白名单，
+        # 清理或换机即丢失（M45）。现随包分发并由启动期钩子幂等安装/启用。
+        "services/teslausb-logrotate.service",
+        "services/teslausb-logrotate.timer",
         # requirements (2026-07-26 v0.3.0 — 升级包必须包含，否则新 venv 无依赖)
         "requirements.txt",
         # boombox + lightshow + wrap + license_plate (2026-07-26 — app_helpers.py 依赖)

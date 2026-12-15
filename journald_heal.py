@@ -340,22 +340,34 @@ def isolate(paths, dry_run=False):
 
 
 def _snapshot_open_inodes():
-    """返回「当前被任意进程打开的 inode」集合 (st_dev, st_ino)。
+    """返回「当前被任意进程打开的 inode → 持有进程 comm 集合」映射。
 
     为什么需要（审查发现）：``.journal~`` 平时是 rotate 的**已完成**中间态，删掉无害；
     但 rotate 卡住时 journald 仍持有它的 fd —— 此时 ``unlink`` 不释放 inode，
     而它后续的 rename 会得到 ENOENT，**那一次 rotate 永久失败**
     （正是 ``system_journal`` 变 NULL 的老故障路径）。
 
+    v0.3.1.102（M171）：此前只返回 inode 集合，任何持有者都跳过 → Web 常驻的
+    ``journalctl -f`` 读者把 20 个 ``.journal~`` 全部钉住（扫 21 跳 21 删 0）。
+    现在记录持有者 comm：**只有 systemd-journald 持有的才跳过**；只有读者
+    （journalctl 等）持有的允许 unlink（名字立刻消失，空间在读者退出/重启后释放，
+    调用方在报告里单列 deferred_bytes）。
+
     一次性快照而非逐文件扫 /proc：24 个候选文件 × 上千 fd，逐次扫是十几万次 stat。
-    非 Linux / 无权限时返回空集合（不阻塞正常清理）。
+    非 Linux / 无权限时返回空映射（不阻塞正常清理）。
     """
-    held = set()
+    held = {}
     try:
         pids = [d for d in os.listdir("/proc") if d.isdigit()]
     except OSError:
         return held
     for pid in pids:
+        try:
+            with open("/proc/%s/comm" % pid, "r", encoding="utf-8",
+                      errors="replace") as f:
+                comm = f.read().strip() or "?"
+        except OSError:
+            comm = "?"
         fd_dir = "/proc/%s/fd" % pid
         try:
             fds = os.listdir(fd_dir)
@@ -366,8 +378,12 @@ def _snapshot_open_inodes():
                 st = os.stat(os.path.join(fd_dir, fd))
             except OSError:
                 continue
-            held.add((st.st_dev, st.st_ino))
+            held.setdefault((st.st_dev, st.st_ino), set()).add(comm)
     return held
+
+
+# 持有 .journal~ 且使 unlink 有旋转风险的进程名（只有 journald 自己要 rename 它）
+_JOURNALD_HOLDER_COMMS = ("systemd-journald", "systemd-journal")
 
 
 def prune_tilde(keep_days=3, dry_run=False, recent_guard_s=600):
@@ -390,7 +406,8 @@ def prune_tilde(keep_days=3, dry_run=False, recent_guard_s=600):
     """
     report = {"scan": 0, "fail_isolated": [], "deleted": [], "kept_recent": [],
               "kept_young": [], "errors": [], "freed_bytes": 0,
-              "aborted": "", "skipped_held": [], "skipped_budget": []}
+              "aborted": "", "skipped_held": [], "skipped_budget": [],
+              "deleted_reader_held": [], "deferred_bytes": 0}
 
     # 下限保护（审查发现）：keep_days=0 会把所有 10 分钟以上的 ~ 全删掉，
     # 一次误输入就是一次不可逆的历史日志丢失。最少保留 1 天。
@@ -479,12 +496,15 @@ def prune_tilde(keep_days=3, dry_run=False, recent_guard_s=600):
         if age < keep_days * 86400:
             report["kept_young"].append(p)
             continue
+        reader_held = False
         try:
             st = os.stat(p)
-            if (st.st_dev, st.st_ino) in held_inodes:
+            holders = held_inodes.get((st.st_dev, st.st_ino), set())
+            if any(c in _JOURNALD_HOLDER_COMMS or c == "?" for c in holders):
                 report["skipped_held"].append(p)
-                log("跳过（仍被进程持有）: %s" % p)
+                log("跳过（systemd-journald/未知持有者仍持有）: %s" % p)
                 continue
+            reader_held = bool(holders)
         except OSError as e:
             report["errors"].append("%s: %s" % (p, e))
             continue
@@ -494,19 +514,31 @@ def prune_tilde(keep_days=3, dry_run=False, recent_guard_s=600):
                 % (PRUNE_DELETE_BUDGET / 1048576.0, p))
             continue
         if dry_run:
-            log("[dry-run] 将删除超期残留: %s (%.1fMB, %d 天前)"
-                % (p, size / 1048576.0, age // 86400))
+            log("[dry-run] 将删除超期残留: %s (%.1fMB, %d 天前)%s"
+                % (p, size / 1048576.0, age // 86400,
+                   "（读者持有，空间待其退出释放）" if reader_held else ""))
             report["deleted"].append(p)
             report["freed_bytes"] += size
             freed += size
+            if reader_held:
+                report["deleted_reader_held"].append(p)
+                report["deferred_bytes"] += size
             continue
         try:
             os.unlink(p)
             report["deleted"].append(p)
             report["freed_bytes"] += size
             freed += size
-            log("已删除超期残留: %s (%.1fMB, %d 天前)"
-                % (p, size / 1048576.0, age // 86400))
+            if reader_held:
+                # 只读读者持有 inode 时 unlink 安全：目录项立刻消失，磁盘空间
+                # 要等持有者退出（如 Web 重启）才真正释放。如实单列，不谎报已回收。
+                report["deleted_reader_held"].append(p)
+                report["deferred_bytes"] += size
+                log("已删除超期残留（读者持有，空间待其退出释放）: %s (%.1fMB, %d 天前)"
+                    % (p, size / 1048576.0, age // 86400))
+            else:
+                log("已删除超期残留: %s (%.1fMB, %d 天前)"
+                    % (p, size / 1048576.0, age // 86400))
         except OSError as e:
             report["errors"].append("%s: %s" % (p, e))
     return report
@@ -630,14 +662,18 @@ def _run_prune(args):
     log("隔离损坏        : %d 个" % len(rep["fail_isolated"]))
     for p in rep["fail_isolated"][:12]:
         log("  隔离: %s" % p)
-    log("删除超期        : %d 个，释放 %.1fMB"
-        % (len(rep["deleted"]), rep["freed_bytes"] / 1048576.0))
+    log("删除超期        : %d 个，计入 %.1fMB（其中 %.1fMB 待读者退出释放）"
+        % (len(rep["deleted"]), rep["freed_bytes"] / 1048576.0,
+           rep.get("deferred_bytes", 0) / 1048576.0))
     for p in rep["deleted"][:12]:
         log("  删除: %s" % p)
     log("保留(10 分钟内) : %d 个（可能正在 rotate）" % len(rep["kept_recent"]))
     log("保留(未超期)    : %d 个" % len(rep["kept_young"]))
     if rep["skipped_held"]:
-        log("跳过(进程持有)  : %d 个" % len(rep["skipped_held"]))
+        log("跳过(journald 持有): %d 个" % len(rep["skipped_held"]))
+    if rep.get("deleted_reader_held"):
+        log("其中读者持有    : %d 个，%.1fMB 待读者退出释放"
+            % (len(rep["deleted_reader_held"]), rep["deferred_bytes"] / 1048576.0))
     if rep["skipped_budget"]:
         log("跳过(预算用尽)  : %d 个（下次运行继续）" % len(rep["skipped_budget"]))
     for e in rep["errors"][:10]:
@@ -663,6 +699,9 @@ def _run_prune(args):
                     "kept_young": len(rep["kept_young"]),
                     "skipped_held": len(rep["skipped_held"]),
                     "skipped_budget": len(rep["skipped_budget"]),
+                    "deleted_reader_held": len(rep.get("deleted_reader_held", [])),
+                    "deferred_bytes": rep.get("deferred_bytes", 0),
+                    "deferred_mb": round(rep.get("deferred_bytes", 0) / 1048576.0, 1),
                     "errors": rep["errors"],
                 }, f, ensure_ascii=False, indent=2)
                 f.flush()

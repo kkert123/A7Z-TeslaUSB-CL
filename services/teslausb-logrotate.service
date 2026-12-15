@@ -1,0 +1,17 @@
+[Unit]
+Description=TeslaUSB A7Z 每日日志轮转（按天切分 + 延迟压缩）
+Documentation=https://github.com/kkert123/A7Z-TeslaUSB-CL
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+WorkingDirectory=/opt/radxa_data/teslausb
+Environment=SYSTEMD_COLORS=0
+# v0.3.1.102（M171）：按天归档 x.log-YYYYMMDD、第 3 天压缩、保留 7 天；
+# 包括 kernel_live.log / auth_audit.log 等数据目录日志与 net/shutdown-trace。
+ExecStart=/usr/bin/python3 -u /opt/radxa_data/teslausb/utils/log_rotator.py
+TimeoutStartSec=180
+StandardOutput=journal
+StandardError=journal
