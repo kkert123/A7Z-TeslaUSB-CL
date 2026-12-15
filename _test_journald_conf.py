@@ -37,7 +37,8 @@ class TestJournaldMigration(unittest.TestCase):
                     "SystemMaxUse=1G\n"
                     "ForwardToSyslog=no\n")
         with open(us.JOURNALD_LEGACY_LIMITS, "w") as f:
-            f.write("[Journal]\nSystemMaxUse=600M\nSystemMaxFileSize=64M\n")
+            f.write("[Journal]\nSystemMaxUse=600M\nSystemMaxFileSize=64M\n"
+                    "MaxRetentionSec=30day\n")
 
     def tearDown(self):
         (us.JOURNALD_MAIN_CONF, us.JOURNALD_LEGACY_LIMITS,
@@ -97,7 +98,7 @@ class TestJournaldMigration(unittest.TestCase):
         us._run = lambda args, timeout=30: (calls.append(args) or (0, "", ""))
         us._journald_effective_values = lambda: {
             "SyncIntervalSec": "30s", "SystemMaxFileSize": "16M",
-            "SystemMaxUse": "600M"}
+            "SystemMaxUse": "600M", "MaxRetentionSec": "30day"}
         ok, msg = us._ensure_journald_tuning()
         self.assertIs(ok, True, msg)
         self.assertTrue(os.path.isfile(us.JOURNALD_TUNING_DST))
@@ -116,7 +117,7 @@ class TestJournaldMigration(unittest.TestCase):
         us._run = fake_run
         us._journald_effective_values = lambda: {
             "SyncIntervalSec": "30s", "SystemMaxFileSize": "16M",
-            "SystemMaxUse": "600M"}
+            "SystemMaxUse": "600M", "MaxRetentionSec": "30day"}
         ok, msg = us._ensure_journald_tuning()
         self.assertIs(ok, False)
         self.assertIn("已回滚", msg)
@@ -129,7 +130,7 @@ class TestJournaldMigration(unittest.TestCase):
         us._run = lambda args, timeout=30: (0, "", "")
         us._journald_effective_values = lambda: {
             "SyncIntervalSec": "30s", "SystemMaxFileSize": "16M",
-            "SystemMaxUse": "600M"}
+            "SystemMaxUse": "600M", "MaxRetentionSec": "30day"}
         us._migrate_journald_legacy = lambda: (False, "journald 配置收敛失败: EIO", [])
         ok, msg = us._ensure_journald_tuning()
         self.assertIs(ok, False)

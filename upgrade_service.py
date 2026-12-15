@@ -1534,7 +1534,7 @@ def _migrate_journald_legacy():
     动作（仅当检测到旧配置时执行，幂等）：
       1. 备份原文件到 data/backup/journald-config/<ts>/
       2. 注释主配置里与 canonical drop-in 同名的生效键（其它键原样保留）
-      3. 99-a7z-limits.conf **仅当只含这 3 个已知键** 时移入备份目录并移除；
+      3. 99-a7z-limits.conf **仅当只含这 4 个已知键** 时移入备份目录并移除；
          含未知键则拒绝迁移并报错（绝不静默删用户配置）
 
     返回 (changed, msg, backups)；backups 是 [(dst, bak)] 供校验失败时回滚。
@@ -1554,7 +1554,8 @@ def _migrate_journald_legacy():
         if limits_exists:
             with open(limits_path, "r", encoding="utf-8") as f:
                 lim_text = f.read()
-            allowed = ("SyncIntervalSec", "SystemMaxFileSize", "SystemMaxUse")
+            allowed = ("SyncIntervalSec", "SystemMaxFileSize", "SystemMaxUse",
+                       "MaxRetentionSec")
             for line in lim_text.splitlines():
                 s = line.strip()
                 if not s or s.startswith("#") or s.startswith(";") or s.startswith("["):
@@ -1575,7 +1576,7 @@ def _migrate_journald_legacy():
             out_lines = []
             for line in main_text.splitlines(keepends=True):
                 s = line.lstrip()
-                if re.match(r"^(SyncIntervalSec|SystemMaxFileSize|SystemMaxUse)\s*=", s):
+                if re.match(r"^(SyncIntervalSec|SystemMaxFileSize|SystemMaxUse|MaxRetentionSec)\s*=", s):
                     out_lines.append(
                         "# [v0.3.1.102 已迁移到 99-a7z-tuning.conf] " + s)
                     changed = True
@@ -1668,6 +1669,8 @@ def _ensure_journald_tuning():
         "# 单文件 64M -> 16M：损坏时最多丢 16M\n"
         "SystemMaxFileSize=16M\n"
         "SystemMaxUse=600M\n"
+        "# 保留策略：与旧 99-a7z-limits.conf 的 MaxRetentionSec=30day 保持一致\n"
+        "MaxRetentionSec=30day\n"
     )
     try:
         had_tuning = os.path.isfile(JOURNALD_TUNING_DST)
@@ -1733,7 +1736,8 @@ def _ensure_journald_tuning():
         bad = []
         for k, v in (("SyncIntervalSec", "30s"),
                      ("SystemMaxFileSize", "16M"),
-                     ("SystemMaxUse", "600M")):
+                     ("SystemMaxUse", "600M"),
+                     ("MaxRetentionSec", "30day")):
             if eff.get(k) != v:
                 bad.append("%s=%s(期望 %s)" % (k, eff.get(k), v))
         if bad:
@@ -1751,8 +1755,8 @@ def _ensure_journald_tuning():
         if mig_msg:
             parts.append(mig_msg)
         return True, ("journald 配置已收敛并重启（%s；生效值 SyncIntervalSec=30s / "
-                      "SystemMaxFileSize=16M / SystemMaxUse=600M）"
-                      % "；".join(parts))
+                      "SystemMaxFileSize=16M / SystemMaxUse=600M / "
+                      "MaxRetentionSec=30day）" % "；".join(parts))
     except Exception as e:
         return False, f"journald 调优异常: {e}"
 
