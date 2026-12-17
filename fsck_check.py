@@ -189,8 +189,18 @@ class FileSystemChecker:
     def check_sd_health(self) -> Dict:
         """检查 SD 卡健康状态"""
         result = {"name": "unknown", "health_status": "unknown"}
-        mmc_path = "/sys/block/mmcblk0/device"
-        if os.path.exists(mmc_path):
+        # 根设备名会变（R5=mmcblk0，R9=mmcblk1），动态找 mmcblk*/device
+        mmc_path = None
+        try:
+            for b in sorted(os.listdir("/sys/block")):
+                if b.startswith("mmcblk"):
+                    cand = os.path.join("/sys/block", b, "device")
+                    if os.path.isdir(cand):
+                        mmc_path = cand
+                        break
+        except Exception:
+            mmc_path = None
+        if mmc_path and os.path.exists(mmc_path):
             try:
                 name_file = os.path.join(mmc_path, "name")
                 if os.path.exists(name_file):

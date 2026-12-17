@@ -1447,7 +1447,7 @@ FAN_CURVE_DEFAULT = {
         {"temp": 65, "pwm": 210},
         {"temp": 70, "pwm": 255},
     ],
-    "lowest_pwm": 50,
+    "lowest_pwm": 90,
 }
 
 

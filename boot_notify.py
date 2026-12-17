@@ -155,8 +155,8 @@ def get_nvme_temp() -> float:
         )
         if result.returncode == 0:
             import re
-            # Match "temperature : 68 C" pattern
-            m = re.search(r'temperature\s*:\s*(\d+)\s*C', result.stdout)
+            # nvme-cli 1.x: "temperature : 68 C"；2.x: "temperature : 58 °C (331 K)"
+            m = re.search(r'temperature\s*:\s*(\d+)\s*[°℃]?\s*C', result.stdout)
             if m:
                 return float(m.group(1))
     except Exception:

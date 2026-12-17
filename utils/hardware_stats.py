@@ -409,9 +409,25 @@ def get_fan_status():
     """获取 CPU 风扇 PWM 占空比。A7Z 风扇无 RPM 传感器，仅 PWM 控制。"""
     result = {'pwm': None, 'pwm_pct': None, 'rpm': None}
     try:
-        # hwmon9 = pwmfan
-        pwm_path = '/sys/class/hwmon/hwmon9/pwm1'
-        if os.path.exists(pwm_path):
+        # 按 hwmon name 找 pwmfan（R9 上是 hwmon1，R5 是 hwmon9，不能写死序号）
+        pwm_path = None
+        try:
+            entries = sorted(os.listdir('/sys/class/hwmon'))
+        except Exception:
+            entries = []
+        for h in entries:
+            base = '/sys/class/hwmon/' + h
+            try:
+                with open(os.path.join(base, 'name'), 'r') as f:
+                    if f.read().strip() != 'pwmfan':
+                        continue
+            except Exception:
+                continue
+            cand = os.path.join(base, 'pwm1')
+            if os.path.exists(cand):
+                pwm_path = cand
+                break
+        if pwm_path:
             with open(pwm_path, 'r') as f:
                 pwm = int(f.read().strip())
             result['pwm'] = pwm

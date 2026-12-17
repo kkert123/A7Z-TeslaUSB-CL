@@ -566,7 +566,7 @@
         <button class="btn btn-sm btn-outline" onclick="fanCurveAddRow()" data-page-node-id="9LGTQmPRytXscPD1uRpT5H">+ 添加</button>
         <button class="btn btn-sm btn-primary" onclick="saveFanCurve()" data-page-node-id="hch2MchGybcJJbQQJOPKPT">保存</button>
         <span id="fan-curve-status" style="font-size:0.7rem" data-page-node-id="skVtl7urovDhs6BGtqMVLH"></span>
-        <span style="font-size:0.7rem;color:var(--text-muted);margin-left:auto" data-page-node-id="UHJcJEkadtkxNkHk43rhrt">基础 PWM: <input type="number" id="fan-lowest-pwm" min="0" max="255" value="50" style="width:50px;padding:2px 6px;font-size:0.7rem" data-page-node-id="diXpy29XpA0ERn57DvrZM8"></span>
+        <span style="font-size:0.7rem;color:var(--text-muted);margin-left:auto" data-page-node-id="UHJcJEkadtkxNkHk43rhrt">基础 PWM: <input type="number" id="fan-lowest-pwm" min="0" max="255" value="90" style="width:50px;padding:2px 6px;font-size:0.7rem" data-page-node-id="diXpy29XpA0ERn57DvrZM8"></span>
       </div>
     </div>
 
@@ -1588,8 +1588,8 @@ async function load挂载点Status() {
     let 已挂载 = 0, 共 = d.mounts.length;
     tbody.innerHTML = d.mounts.map(m => {
       const pct = m.percent || 0;
-      const color = !m.已挂载 ? 'var(--danger)' : pct > 90 ? 'var(--danger)' : pct > 85 ? 'var(--warning)' : 'var(--success)';
-      if (m.已挂载) 已挂载++;
+      const color = !m.mounted ? 'var(--danger)' : pct > 90 ? 'var(--danger)' : pct > 85 ? 'var(--warning)' : 'var(--success)';
+      if (m.mounted) 已挂载++;
       return '<tr style="border-bottom:0.5px solid var(--border)">' +
         '<td style="padding:4px 6px"><code>' + (m.mount_point || '—') + '</code></td>' +
         '<td style="padding:4px 6px;font-size:0.7rem">' + (m.device || '—') + '</td>' +
@@ -1623,7 +1623,7 @@ async function loadFanCurve() {
     const d = await r.json();
     if (!d.success) { document.getElementById('fan-curve-rows').innerHTML = '<span style="color:var(--danger);font-size:0.75rem">加载失败: ' + (d.error || '未知错误') + '</span>'; return; }
     const curve = d.data.curve || [];
-    document.getElementById('fan-lowest-pwm').value = d.data.lowest_pwm || 50;
+    document.getElementById('fan-lowest-pwm').value = (d.data.lowest_pwm !== undefined && d.data.lowest_pwm !== null) ? d.data.lowest_pwm : 90;
     document.getElementById('fan-curve-rows').innerHTML = curve.map((e, i) =>
       '<div class="fan-row">≥<input type="number" value="' + e.temp + '" min="0" max="125">&deg;C → PWM <input type="number" value="' + e.pwm + '" min="0" max="255" onchange="fanCurveChanged()"> <button class="btn btn-sm btn-outline" onclick="this.parentElement.remove();fanCurveChanged()" style="font-size:10px;padding:2px 6px">x</button></div>'
     ).join('') || '<span style="font-size:0.75rem;color:var(--text-muted)">未设置曲线</span>';
@@ -1643,7 +1643,8 @@ async function saveFanCurve() {
     var inputs = r.querySelectorAll('input[type="number"]');
     if (inputs.length >= 2) curve.push({ temp: parseInt(inputs[0].value) || 55, pwm: parseInt(inputs[1].value) || 170 });
   }
-  var lowest = parseInt(document.getElementById('fan-lowest-pwm').value) || 50;
+  var _lv = parseInt(document.getElementById('fan-lowest-pwm').value);
+  var lowest = isNaN(_lv) ? 90 : _lv;
   var st = document.getElementById('fan-curve-status');
   try {
     var r = await fetch('/api/fan/curve', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ curve, lowest_pwm: lowest }) });

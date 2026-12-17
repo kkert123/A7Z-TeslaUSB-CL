@@ -1,4 +1,5 @@
 """NVMe 温度监控与健康度查询模块"""
+import re
 import subprocess
 import time
 
@@ -40,42 +41,35 @@ def _refresh_nvme_cache(force=False):
             'critical_warning': None, 'power_on_hours': None,
             'data_units_written_gb': None, 'data_units_written_bytes': None, 'health_pct': None,
         }
+        def _first_int(s):
+            m = re.search(r'-?\d+', s)
+            return int(m.group(0)) if m else None
+
+        # nvme-cli 2.x（R9 trixie 2.13）输出与 1.x（R5 bullseye）不同，逐项兼容：
+        #   temperature        : 58 °C (331 K)   ← 带 ° 与开尔文括注
+        #   Data Units Written : 72815325 (37.28 TB)  ← key 带空格、val 带括注
+        #   percentage_used    : 21% / available_spare : 100%
         for line in raw_output.split('\n'):
             if ':' not in line:
                 continue
             key_raw, val = line.split(':', 1)
-            key = key_raw.strip().lower()
-            val = val.strip().replace('%', '').replace(' C', '').replace(',', '').replace('°C', '')
+            key = key_raw.strip().lower().replace(' ', '_')
 
             if key == 'temperature':
-                try:
-                    temp = int(val)
-                except ValueError:
-                    pass
+                v = _first_int(val)
+                if v is not None:
+                    temp = v
             elif key == 'percentage_used':
-                try:
-                    health['percentage_used'] = int(val) if val.lstrip('-').isdigit() else None
-                except ValueError:
-                    pass
+                health['percentage_used'] = _first_int(val)
             elif key == 'available_spare':
-                try:
-                    health['available_spare'] = int(val) if val.isdigit() else None
-                except ValueError:
-                    pass
+                health['available_spare'] = _first_int(val)
             elif key == 'critical_warning':
-                try:
-                    health['critical_warning'] = int(val) if val.lstrip('-').isdigit() else None
-                except ValueError:
-                    pass
+                health['critical_warning'] = _first_int(val)
             elif key == 'power_on_hours':
-                try:
-                    health['power_on_hours'] = int(val.replace(',', '')) if val.replace(',', '').isdigit() else None
-                except ValueError:
-                    pass
+                health['power_on_hours'] = _first_int(val)
             elif key == 'data_units_written':
-                raw = val.replace(',', '')
-                if raw.isdigit():
-                    raw_int = int(raw)
+                raw_int = _first_int(val)
+                if raw_int is not None:
                     health['data_units_written_gb'] = round(raw_int * 1000 * 512 / (1024**3), 1)
                     health['data_units_written_bytes'] = raw_int * 1000 * 512
 
