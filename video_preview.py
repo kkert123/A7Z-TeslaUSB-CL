@@ -21,7 +21,7 @@ import logging
 from pathlib import Path
 from datetime import datetime
 from typing import Optional, Dict, List, Tuple
-from config import PARTITIONS
+from config import PARTITIONS, PREVIEW_DIR, THUMBNAIL_DIR
 from PIL import Image, ImageDraw, ImageFont
 import tempfile
 
@@ -110,7 +110,8 @@ class VideoPreviewGenerator:
             watermark_enabled: 是否启用水印
             preview_quality: 微信推送四宫格 JPEG 质量（75/80/85/90）
         """
-        self.output_dir = output_dir or Path('/opt/teslausb-web/data/previews')
+        # 预览图落盘目录统一从 config 取（v0.4.0.2 前硬编码 /opt/teslausb-web/data/previews）
+        self.output_dir = output_dir or Path(PREVIEW_DIR)
         self.output_dir.mkdir(parents=True, exist_ok=True)
         
         self.font_path = font_path
@@ -807,7 +808,8 @@ def generate_thumbnail_for_event(folder_type: str, event_id: str) -> dict:
 
     try:
         base_cam_path = Path(PARTITIONS["cam"]) / "TeslaCam"
-        thumb_dir = Path('/opt/teslausb-web/static/thumbnails')
+        # v0.4.0.2：统一用 config.THUMBNAIL_DIR（旧版硬编码 /opt/teslausb-web/static/thumbnails）
+        thumb_dir = Path(THUMBNAIL_DIR)
         thumb_dir.mkdir(parents=True, exist_ok=True)
 
         # 根据 folder_type 定位视频文件（统一用前摄像头）

@@ -8,7 +8,7 @@ A7Z TeslaUSB 统一配置文件
 import os
 
 # ─── 应用版本号 ───
-APP_VERSION = "0.4.0.1"
+APP_VERSION = "0.4.0.2"
 
 # ─── AP+STA 并发开关（v0.3.1.62）───
 # True  = 允许 AP 与 STA 同时工作（wlan0 始终作 STA，另建 ap0 作紧急 AP）；
@@ -42,6 +42,13 @@ CONFIG_DIR = os.path.join(TESLAUSB_ROOT, "config")
 DATA_DIR = os.path.join(TESLAUSB_ROOT, "data")
 STATIC_DIR = os.path.join(TESLAUSB_ROOT, "static")
 THUMBNAIL_DIR = os.path.join(STATIC_DIR, "thumbnails")
+
+# ─── 共享缓存目录（v0.4.0.2）───
+# 预览图（哨兵四宫格 JPEG）落盘目录。旧版各处硬编码 /opt/teslausb-web/data/previews
+# （旧部署布局遗留，不在 DATA_ROOT 下 → 升级/回滚/清理/备份都管不到它，全新安装
+# 也不存在该目录）。统一收敛到 DATA_ROOT/shared/previews，与 shared/thumbnails 同级。
+SHARED_DIR = os.path.join(DATA_ROOT, "shared")
+PREVIEW_DIR = os.path.join(SHARED_DIR, "previews")
 
 # ─── 关键文件路径 ───
 # 哨兵状态文件与 sentry_service.py / config/sentry.json 保持一致

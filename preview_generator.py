@@ -37,11 +37,12 @@ logging.basicConfig(
 logger = logging.getLogger('preview_generator')
 
 # 常量
-from config import PARTITIONS
+from config import PARTITIONS, DATA_DIR, PREVIEW_DIR as _CFG_PREVIEW_DIR
 BASE_CAM_PATH = Path(PARTITIONS["cam"]) / "TeslaCam"
-QUEUE_FILE = Path('/opt/teslausb-web/data/preview_queue.json')
-THUMB_DIR = Path('/opt/teslausb-web/static/thumbnails')
-PREVIEW_DIR = Path('/opt/teslausb-web/data/previews')
+# v0.4.0.2：遗留路径 /opt/teslausb-web/* 收敛到当前部署布局
+QUEUE_FILE = Path(DATA_DIR) / 'preview_queue.json'
+THUMB_DIR = Path('/opt/radxa_data/teslausb/static/thumbnails')
+PREVIEW_DIR = Path(_CFG_PREVIEW_DIR)
 
 # CPU 阈值
 CPU_START_THRESHOLD = 30.0   # ≤30% 开始工作
@@ -329,7 +330,7 @@ class ThumbnailQueue:
 # ---------------------------------------------------------------------------
 
 # 模块级路径设置（避免每次循环重复插入）
-_TESLAUSB_PATH = '/opt/teslausb-web'
+_TESLAUSB_PATH = '/opt/radxa_data/teslausb'
 if _TESLAUSB_PATH not in sys.path:
     sys.path.insert(0, _TESLAUSB_PATH)
 

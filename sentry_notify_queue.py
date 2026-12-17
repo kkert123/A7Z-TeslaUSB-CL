@@ -50,7 +50,12 @@ THUMB_DIR = Path('/opt/radxa_data/teslausb/static/thumbnails')
 # video_preview.py 的默认输出目录（正常推送四宫格图/缩略图实际落盘位置）。
 # 与 THUMB_DIR 目录不同、命名约定也不同，reconcile 补发时必须一并查找复用，
 # 否则找不到正常推送已生成的缩略图，只能依赖 ffmpeg 现生成。
-PREVIEWS_DIR = Path('/opt/teslausb-web/data/previews')
+# v0.4.0.2：统一取自 config.PREVIEW_DIR（原硬编码 /opt/teslausb-web/data/previews）
+try:
+    from config import PREVIEW_DIR as _CFG_PREVIEW_DIR  # type: ignore
+except Exception:  # 测试/离线环境兜底
+    _CFG_PREVIEW_DIR = '/opt/radxa_data/shared/previews'
+PREVIEWS_DIR = Path(_CFG_PREVIEW_DIR)
 RECONCILE_MAX_AGE_DAYS = 3        # 只补扫最近 N 天的事件，避免历史全量轰炸
 # 跳过"较新"的事件：必须给 watchdog 正常推送(发文本+编码上传缩略图+延迟)及随后
 # 的 mark_notified 留足时间，否则 reconcile 会抢在 watchdog 完成标记前把"正在被

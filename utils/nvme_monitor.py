@@ -1,4 +1,5 @@
 """NVMe 温度监控与健康度查询模块"""
+import os
 import re
 import subprocess
 import time
@@ -10,6 +11,30 @@ from app_state import state
 # 每次执行都 spawn sudo + pam session，高频调用会拖垮系统（journalctl 刷屏、Flask 响应超时）
 # 节流到 30 秒一次，温度历史采样仍足够（历史本身按调用追加，非实时）
 NVME_CACHE_TTL = 30
+
+
+def parse_nvme_temperature(val):
+    """解析 nvme smart-log 的 temperature 字段值，统一返回整数摄氏度（失败返回 None）。
+
+    ⚠️ nvme-cli 2.x 会随 LANG 本地化温度单位（2026-12-17 R9 实测）：
+        LANG=C            -> "61 °C (334 K)"
+        LANG=en_US.UTF-8  -> "141 °F (334 K)"   ← teslausb-web 服务环境即如此
+    所以不能"取第一个整数"（会把华氏度当摄氏度显示），必须按单位识别：
+        °C / C → 直接取整；°F / F → (F-32)*5/9；括号里的 K → K-273.15。
+    都识别不到就返回 None（宁可显示 — 也不显示错值）。
+    """
+    s = val or ''
+    m = re.search(r'(-?\d+(?:\.\d+)?)\s*(?:°|℃|Â°|\?)?\s*F\b', s)
+    if m:
+        return int(round((float(m.group(1)) - 32.0) * 5.0 / 9.0))
+    m = re.search(r'(-?\d+(?:\.\d+)?)\s*(?:°|℃|Â°|\?)?\s*C\b', s)
+    if m:
+        return int(round(float(m.group(1))))
+    m = re.search(r'\((-?\d+(?:\.\d+)?)\s*K\)', s)
+    if m:
+        return int(round(float(m.group(1)) - 273.15))
+    return None
+
 
 def _refresh_nvme_cache(force=False):
     """运行一次 nvme smart-log，同时解析温度和健康数据并缓存
@@ -25,9 +50,12 @@ def _refresh_nvme_cache(force=False):
                (time.time() - cached['timestamp']) < NVME_CACHE_TTL:
                 return
     try:
+        # 固定 C locale：nvme-cli 2.x 在 en_US.UTF-8 下会把温度打成 °F（见
+        # parse_nvme_temperature 注释）。这里同时锁 locale + 按单位解析，双保险。
         result = subprocess.run(
             ['sudo', '-n', 'nvme', 'smart-log', '/dev/nvme0'],
-            capture_output=True, text=True, timeout=5
+            capture_output=True, text=True, timeout=5,
+            env={**os.environ, 'LC_ALL': 'C', 'LANG': 'C'}
         )
         if result.returncode != 0:
             return
@@ -46,7 +74,7 @@ def _refresh_nvme_cache(force=False):
             return int(m.group(0)) if m else None
 
         # nvme-cli 2.x（R9 trixie 2.13）输出与 1.x（R5 bullseye）不同，逐项兼容：
-        #   temperature        : 58 °C (331 K)   ← 带 ° 与开尔文括注
+        #   temperature        : 58 °C (331 K) / 英文环境 136 °F (331 K) ← 单位随 LANG 变
         #   Data Units Written : 72815325 (37.28 TB)  ← key 带空格、val 带括注
         #   percentage_used    : 21% / available_spare : 100%
         for line in raw_output.split('\n'):
@@ -56,7 +84,7 @@ def _refresh_nvme_cache(force=False):
             key = key_raw.strip().lower().replace(' ', '_')
 
             if key == 'temperature':
-                v = _first_int(val)
+                v = parse_nvme_temperature(val)
                 if v is not None:
                     temp = v
             elif key == 'percentage_used':

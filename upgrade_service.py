@@ -478,7 +478,7 @@ def _do_upgrade_impl(ctx, new_version, asset_url, sha256_expected=None, sig_url=
                     _cleanup(tarball, sig_file)
                     shutil.rmtree(new_dir, ignore_errors=True)
                     return False, f"升级包包含非法路径: {_m_path!r}，已中止"
-            _t.extractall(new_dir)
+            _extractall_safe(_t, new_dir)
     except Exception as _e:
         _clear_progress()
         _cleanup(tarball, sig_file)
@@ -623,7 +623,7 @@ def _do_upgrade_from_tarball_impl(ctx, tarball_path, new_version):
                 if _m_path.startswith('/') or '..' in _m_path.split('/'):
                     shutil.rmtree(new_dir, ignore_errors=True)
                     return False, f"升级包包含非法路径: {_m_path!r}，已中止"
-            _t.extractall(new_dir)
+            _extractall_safe(_t, new_dir)
     except Exception as _e:
         shutil.rmtree(new_dir, ignore_errors=True)
         return False, f"解压失败: {_e}"
@@ -1050,6 +1050,25 @@ def _sha256_file(path):
     return h.hexdigest()
 
 
+def _extractall_safe(tf, dest):
+    """带显式 filter 的 tarfile.extractall（v0.4.0.2 / M179）。
+
+    背景：Python 3.12+ 的 TarFile.extractall 新增 filter 参数；3.13 不传会发
+    DeprecationWarning，3.14 起默认改为 'data'。此前三处解包都没传 filter：
+    现在行为取决于 Python 版本（"跨版本漂移"）。调用方已手工作过路径/链接校验，
+    这里再显式传 filter='data' 把标准库层的防护（CVE-2007-4559：绝对路径、
+    ..、符号链接/硬链接、设备文件、setuid/setgid 位）钉死，并在旧解释器
+    （<3.12 无该参数）上自动回退。
+    """
+    try:
+        tf.extractall(dest, filter='data')
+    except TypeError as e:
+        # 仅当旧解释器不认 filter 关键字（Python < 3.12）才回退；其余 TypeError 照常抛出
+        if 'filter' not in str(e):
+            raise
+        tf.extractall(dest)
+
+
 def _verify_bak_sha256(tar_path):
     """校验 bak 压缩包 SHA256（.sha256 存在则比对；缺失则现场计算补写）"""
     sha_file = tar_path + ".sha256"
@@ -1106,7 +1125,7 @@ def _restore_from_bak(version):
                 if m.issym() or m.islnk():
                     shutil.rmtree(target, ignore_errors=True)
                     return False, f"备份包含链接成员（拒绝）: {p!r}，已中止"
-            tf.extractall(target)
+            _extractall_safe(tf, target)
     except Exception as e:
         shutil.rmtree(target, ignore_errors=True)
         return False, f"备份解压失败: {e}"

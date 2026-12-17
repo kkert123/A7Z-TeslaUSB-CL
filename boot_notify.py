@@ -146,19 +146,43 @@ def get_cpu_info() -> Dict:
 
 
 def get_nvme_temp() -> float:
-    """获取 NVMe SSD 温度"""
+    """获取 NVMe SSD 温度（摄氏度）。
+
+    v0.4.0.2：nvme-cli 2.x 的温度单位随 LANG 变（en_US.UTF-8 输出 °F），
+    原来只认「数字+C」的正则在英文环境下匹配不到 → 回退 0.0。这里锁 C locale
+    并复用 utils.nvme_monitor.parse_nvme_temperature 做单位感知解析。
+    """
     # 方法1: nvme smart-log
     try:
         result = subprocess.run(
             ["sudo", "-n", "nvme", "smart-log", "/dev/nvme0"],
-            capture_output=True, text=True, timeout=10
+            capture_output=True, text=True, timeout=10,
+            env={**os.environ, "LC_ALL": "C", "LANG": "C"}
         )
         if result.returncode == 0:
             import re
-            # nvme-cli 1.x: "temperature : 68 C"；2.x: "temperature : 58 °C (331 K)"
-            m = re.search(r'temperature\s*:\s*(\d+)\s*[°℃]?\s*C', result.stdout)
+            m = re.search(r'temperature\s*:\s*([^\n]+)', result.stdout)
             if m:
-                return float(m.group(1))
+                try:
+                    from utils.nvme_monitor import parse_nvme_temperature
+                except Exception:
+                    parse_nvme_temperature = None
+                if parse_nvme_temperature is not None:
+                    v = parse_nvme_temperature(m.group(1))
+                    if v is not None:
+                        return float(v)
+                else:
+                    # 兜底：仍兼容 °C / °F / (K) 三种写法
+                    raw = m.group(1)
+                    mm = re.search(r'(\d+(?:\.\d+)?)\s*[°℃]?\s*C\b', raw)
+                    if mm:
+                        return float(int(round(float(mm.group(1)))))
+                    mm = re.search(r'(\d+(?:\.\d+)?)\s*[°℃]?\s*F\b', raw)
+                    if mm:
+                        return float(int(round((float(mm.group(1)) - 32.0) * 5.0 / 9.0)))
+                    mm = re.search(r'\((\d+(?:\.\d+)?)\s*K\)', raw)
+                    if mm:
+                        return float(int(round(float(mm.group(1)) - 273.15)))
     except Exception:
         pass
     

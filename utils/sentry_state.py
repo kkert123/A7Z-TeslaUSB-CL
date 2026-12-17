@@ -10,12 +10,11 @@ import tempfile
 from typing import Optional, Dict, Any
 
 try:
-    from config import SENTRY_STATE_FILE  # type: ignore
+    from config import SENTRY_STATE_FILE, PREVIEW_DIR  # type: ignore
 except Exception:  # 测试/离线环境兜底
     SENTRY_STATE_FILE = "/opt/radxa_data/data/sentry_events.json"
-
-# 预览图实际落盘目录（与 sentry_watchdog.py 的 PREVIEW_DIR 一致）
-PREVIEW_DIR = "/opt/teslausb-web/data/previews"
+    # 预览图实际落盘目录（v0.4.0.1 前各处硬编码 /opt/teslausb-web/data/previews）
+    PREVIEW_DIR = "/opt/radxa_data/shared/previews"
 
 
 def load_state() -> Dict[str, Any]:
@@ -91,9 +90,16 @@ def set_event_status(event_id: str, status: str,
 
 
 def build_preview_url(preview_path: Optional[str]) -> Optional[str]:
-    """将预览图绝对路径转为 HTTP 服务 URL；文件不存在返回 None。"""
+    """将预览图绝对路径转为 HTTP 服务 URL；文件不存在返回 None。
+
+    v0.4.0.2：预览目录从 /opt/teslausb-web/data/previews 迁到
+    config.PREVIEW_DIR。历史事件（sentry_events.json 里 2700+ 条）存的仍是
+    旧目录绝对路径 → 原路径不存在时按 basename 到 PREVIEW_DIR 兜底查找。
+    """
     if not preview_path:
         return None
-    if not os.path.exists(preview_path):
-        return None
-    return "/api/sentry/preview/" + os.path.basename(preview_path)
+    base = os.path.basename(preview_path)
+    for candidate in (preview_path, os.path.join(PREVIEW_DIR, base)):
+        if os.path.exists(candidate):
+            return "/api/sentry/preview/" + base
+    return None

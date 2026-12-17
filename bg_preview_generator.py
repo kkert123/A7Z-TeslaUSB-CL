@@ -70,7 +70,12 @@ BLOCKED_FILE = Path('/opt/radxa_data/teslausb/data/preview_blocked.json')
 # 放在 QUEUE_FILE 同目录（同一挂载点，且该目录已被证明可写）。
 SCAN_STATE_FILE = QUEUE_FILE.parent / 'preview_scan.json'
 THUMB_DIR = Path('/opt/radxa_data/teslausb/static/thumbnails')
-PREVIEW_DIR = Path('/opt/teslausb-web/data/previews')
+# 预览图目录统一取自 config.PREVIEW_DIR（v0.4.0.2 前硬编码 /opt/teslausb-web/data/previews）
+try:
+    from config import PREVIEW_DIR as _CFG_PREVIEW_DIR  # type: ignore
+except Exception:  # 测试/离线环境兜底
+    _CFG_PREVIEW_DIR = '/opt/radxa_data/shared/previews'
+PREVIEW_DIR = Path(_CFG_PREVIEW_DIR)
 
 # ── CPU 阈值 ──
 CPU_START_THRESHOLD = 50.0   # CPU 低于此值开始生成（A7Z 基线 40-60%）
