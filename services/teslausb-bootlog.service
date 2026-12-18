@@ -1,0 +1,19 @@
+# /etc/systemd/system/teslausb-bootlog.service
+[Unit]
+Description=TeslaUSB A7Z Boot Log Collector (异常关机后自动采集上次 boot 日志)
+Documentation=https://github.com/kkert123/A7Z-TeslaUSB-CL
+# journald 必须先就绪（要读上一次 boot 的持久化 journal）
+After=local-fs.target systemd-journald.service
+Wants=systemd-journald.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=no
+ExecStart=/usr/bin/python3 /opt/radxa_data/teslausb/boot_log_collector.py collect
+StandardOutput=journal
+StandardError=journal
+TimeoutStartSec=180
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

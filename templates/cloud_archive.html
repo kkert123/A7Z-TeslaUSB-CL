@@ -119,7 +119,7 @@
     <button class="btn btn-sm" onclick="refreshCloudFiles()">🔄 刷新</button>
     <button class="btn btn-sm" onclick="navigateCloudUp()" id="btnCloudUp" style="display:none">⬆ 上级</button>
   </div>
-  <div id="cloudFiles"><div style="color:var(--text-muted)">未授权或未连接</div></div>
+  <div id="cloudFiles"><div style="color:var(--text-muted)">加载中...</div></div>
 </div>
 
 <div class="card" style="margin-bottom:var(--s4)">
@@ -268,7 +268,7 @@ async function loadProviders(){
     
     // 检测当前已配置的 provider 并预选
     try{
-      const sr=await fetch('/api/cloud/status');const sd=await sr.json();
+      const sr=await fetch('/api/cloud/status?fast=true');const sd=await sr.json();
       if(sd.success&&sd.configured_provider&&sd.configured_provider.provider_id){
         var cpid=sd.configured_provider.provider_id;
         if(_providers[cpid]){
@@ -849,14 +849,17 @@ loadSyncHistory();         // ~0.1s — 同步历史
 loadUploadQueue();         // ~0.1s — 上传队列
 checkRunningSyncOnLoad();  // 检查是否有正在运行的同步
 // 步骤2: 状态快速检查（跳过 rclone about/lsjson，瞬间返回基本状态）
-refreshStatus(true);       // fast=true — 仅检查 rclone/config，不调用 S3
-// 步骤3: 异步加载完整状态（含 about/lsjson），返回后再加载文件列表
-// F1-7: 串行化 — 完整状态 resolve 后才拉文件列表，避免并发重复 lsjson
-setTimeout(function(){
-  refreshStatus().then(function(){
-    if(_lastStatus&&_lastStatus.remote_configured){refreshCloudFiles();}
-    else{document.getElementById('cloudFiles').innerHTML='<div style="text-align:center;padding:20px;color:var(--text-muted)"><div style="font-size:2rem;margin-bottom:8px">☁️</div><p>未配置云服务商 — 请先在上方选择一个服务商并完成配置</p></div>';}
-  });
-}, 500);
+// 快速状态返回后立即拉云端文件列表；慢速完整状态（about/lsjson）不再阻塞
+// 文件列表——远端不可达时 rclone 超时会让页面长时间停在占位文案。
+refreshStatus(true).then(function(){
+  if(_lastStatus&&_lastStatus.remote_configured){refreshCloudFiles();}
+  else if(_lastStatus){
+    document.getElementById('cloudFiles').innerHTML='<div style="text-align:center;padding:20px;color:var(--text-muted)"><div style="font-size:2rem;margin-bottom:8px">☁️</div><p>未配置云服务商 — 请先在上方选择一个服务商并完成配置</p></div>';
+  } else {
+    document.getElementById('cloudFiles').innerHTML='<div class="msg msg-err">状态获取失败，请稍后刷新重试</div>';
+  }
+});
+// 步骤3: 异步加载完整状态（含 about/lsjson），仅更新状态卡片，不阻塞文件列表
+setTimeout(function(){ refreshStatus(); }, 500);
 </script>
 {% endblock %}

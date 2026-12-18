@@ -881,6 +881,13 @@ def list_cloud_files(path: str = "") -> dict:
     except Exception as e:
         logger.error(f"list_cloud_files 调用 list_remote_files 失败: {e}")
         return {"success": False, "files": [], "message": f"云端列举失败: {e}"}
+    if not ok:
+        return {
+            "success": False,
+            "files": [],
+            "path": path,
+            "message": "云端列举失败：无法连接远端存储（请检查网络或服务商配置）",
+        }
     return {
         "success": ok,
         "files": files,

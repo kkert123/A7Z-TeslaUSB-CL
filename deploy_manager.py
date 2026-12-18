@@ -184,6 +184,13 @@ class Config:
         # systemctl list-jobs 到 /var/log/shutdown-trace.log，绕开会先死的 journald
         "shutdown_trace.sh",
         "services/teslausb-shutdown-trace.service",
+        # 异常关机 boot 日志自动采集：开机检测上次 boot 是否干净关机，异常则把
+        # 上次 boot 的 journal/kernel/err 落盘到 /opt/radxa_data/boot_logs/
+        "boot_log_collector.py",
+        "services/teslausb-bootlog.service",
+        # v0.4.0.5：禁止系统挂起/休眠（logind drop-in 源文件，由 startup_self_heal
+        # 的 _ensure_no_suspend() 幂等安装并 mask sleep/suspend/hibernate 等 target）
+        "services/10-a7z-no-suspend.conf",
         # 硬件看门狗单元（v0.3.1.101 / M169：原先只存在于设备、不在仓库）。
         # 纳入仓库是为了固化 KillMode=process —— 关机时 fork 的喂狗子进程必须
         # 不被 unit 停止杀光，否则卡死仍无兜底。

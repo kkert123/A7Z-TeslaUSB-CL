@@ -1217,6 +1217,10 @@ GUARD_SVC_DST = "/etc/systemd/system/" + GUARD_SVC
 KLOG_SVC = "teslausb-kernel-log.service"
 KLOG_SVC_DST = "/etc/systemd/system/" + KLOG_SVC
 
+# 异常关机 boot 日志采集单元（v0.4.0.5）：oneshot，每次启动检查上次 boot 是否干净关机
+BOOTLOG_SVC = "teslausb-bootlog.service"
+BOOTLOG_SVC_DST = "/etc/systemd/system/" + BOOTLOG_SVC
+
 RTC_SVC = "teslausb-rtc-sync.service"
 RTC_TIMER = "teslausb-rtc-sync.timer"
 
@@ -1249,9 +1253,35 @@ JOURNALD_LEGACY_LIMITS = "/etc/systemd/journald.conf.d/99-a7z-limits.conf"
 # 0444 只读，唯一覆盖方式 = 内核命令行 `watchdog.stop_on_reboot=0`：0 会清掉
 # WDOG_STOP_ON_REBOOT → 不注册 notifier → WDT 保持武装 → 挂死最迟 16s 硬件复位。
 KERNEL_WATCHDOG_CMDLINE_EXTRA = "watchdog.stop_on_reboot=0"
+# v0.4.0.5（2026-12-17/18 两次 NVMe 问题）：禁用 NVMe APST + PCIe ASPM + PCIe 端口 PM。
+# 12-17 16:29 NVMe 因 APST 100ms 进 PS3/PS4、PCIe 链路掉电进 D3cold 后无法回 D0，
+# 控制器 CSTS=0xffffffff、reset 失败被内核永久 disable（直到重启）。内核日志原文：
+#   nvme nvme0: Does your device have a faulty power saving mode enabled?
+#   nvme nvme0: Try "nvme_core.default_ps_max_latency_us=0 pcie_aspm=off pcie_port_pm=off"
+# 三个参数分别关闭设备 APST、PCIe 链路 ASPM、端口 runtime PM（D3cold）三层省电。
+KERNEL_NVME_CMDLINE_EXTRA = (
+    "nvme_core.default_ps_max_latency_us=0",
+    "pcie_aspm=off",
+    "pcie_port_pm=off",
+)
+KERNEL_CMDLINE_TOKENS = (KERNEL_WATCHDOG_CMDLINE_EXTRA,) + KERNEL_NVME_CMDLINE_EXTRA
 KERNEL_CMDLINE_PATH = "/etc/kernel/cmdline"
 EXTLINUX_CONF_PATH = "/boot/extlinux/extlinux.conf"
 UBOOT_UPDATE_BIN = "/usr/sbin/u-boot-update"
+
+# v0.4.0.5（2026-12-17 23:29 实测）：启动 62s 后发生 suspend→resume 22 分钟，
+# 期间 Tailscale/Web 全部失联；A7Z 无显示器/无合盖，禁止系统挂起与休眠。
+# 单元随包分发，由 startup_self_heal 的 _ensure_no_suspend() 幂等安装 mask + logind drop-in。
+NO_SUSPEND_CONF_NAME = "10-a7z-no-suspend.conf"
+NO_SUSPEND_CONF_DST = "/etc/systemd/logind.conf.d/" + NO_SUSPEND_CONF_NAME
+NO_SUSPEND_TARGETS = (
+    "sleep.target",
+    "suspend.target",
+    "hibernate.target",
+    "hybrid-sleep.target",
+    "suspend-then-hibernate.target",
+)
+SYSTEMD_UNIT_DIR = "/etc/systemd/system"
 
 # v0.3.1.66（M106）：升级/开机后必须让**全部**本项目服务跑上新代码。
 # 这几个原先既不在升级后置钩子里、也不在启动期自愈里，于是会一直运行
@@ -1421,6 +1451,135 @@ def _ensure_kernel_log_service():
         return None, ""
     except Exception as e:
         return False, f"确保 {KLOG_SVC} 异常: {e}"
+
+
+def _ensure_bootlog_service():
+    """启动期幂等自愈（v0.4.0.5）——确保异常关机 boot 日志采集单元已安装并启用。
+
+    背景：断电/硬复位/看门狗复位后，下一次启动需要自动保留上一次 boot 的
+    journal/kernel 日志用于取证（后续启动会轮转/覆盖旧 journal）。
+    boot_log_collector.py 每次启动以 oneshot 运行：读取上一次 boot 末尾判断是否
+    干净关机，异常时落盘到 /opt/radxa_data/boot_logs/（独立于版本目录，升级不丢）。
+
+    与 kernel-log/usb-guard 同理（M45/M75）：单元随包分发 + 常驻服务幂等自愈安装。
+    oneshot 不常驻，无需 restart；仅在首次安装/内容变化时启用并 start 一次
+    （脚本按 boot_id 幂等，重复 start 无副作用）。
+
+    返回 (ok, msg)：True 已处理 / None 无需处理 / False 失败（警告不阻断）。
+    """
+    src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "services", BOOTLOG_SVC)
+    if not os.path.isfile(src):
+        return False, f"单元源文件缺失: {src}"
+    try:
+        with open(src, "r", encoding="utf-8") as f:
+            want = f.read()
+
+        have = ""
+        if os.path.isfile(BOOTLOG_SVC_DST):
+            try:
+                with open(BOOTLOG_SVC_DST, "r", encoding="utf-8") as f:
+                    have = f.read()
+            except OSError:
+                have = ""
+
+        changed = (have != want)
+        if changed:
+            tmp = "/tmp/" + BOOTLOG_SVC
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(want)
+            os.chmod(tmp, 0o644)
+            rc, _o, err = _run(["cp", "-f", tmp, BOOTLOG_SVC_DST], timeout=30)
+            if rc != 0:
+                return False, f"安装 {BOOTLOG_SVC} 失败: {err}"
+            _run(["systemctl", "daemon-reload"], timeout=30)
+
+        rc, out, _e = _run(["systemctl", "is-enabled", BOOTLOG_SVC], timeout=15)
+        enabled = (out or "").strip().startswith("enabled")
+        if not enabled:
+            _run(["systemctl", "enable", BOOTLOG_SVC], timeout=30)
+
+        started = False
+        if changed:
+            _run(["systemctl", "start", "--no-block", BOOTLOG_SVC], timeout=30)
+            started = True
+
+        if changed or not enabled or started:
+            return True, (f"{BOOTLOG_SVC} 已安装并启用"
+                          f"（changed={changed} enabled={enabled} started={started}）")
+        return None, ""
+    except Exception as e:
+        return False, f"确保 {BOOTLOG_SVC} 异常: {e}"
+
+
+def _no_suspend_target_masked(target):
+    """返回 target 是否已 mask（/etc/systemd/system/<target> -> /dev/null）。"""
+    link = os.path.join(SYSTEMD_UNIT_DIR, target)
+    try:
+        return os.path.islink(link) and os.readlink(link) == "/dev/null"
+    except OSError:
+        return False
+
+
+def _ensure_no_suspend():
+    """启动期幂等自愈（v0.4.0.5 / M182）——禁止系统挂起/休眠。
+
+    背景：2026-12-17 23:29:24 设备启动 62s 后发生过一次 suspend→resume（monotonic
+    冻结 22m10s、wall 跳变、tailscaled 记录 `time jump detected (slept 22m24s)`），
+    期间 Tailscale/Web 全部失联。A7Z 无显示器/无合盖，禁止挂起避免再次失联。
+
+    动作（幂等）：
+      1. 安装 /etc/systemd/logind.conf.d/10-a7z-no-suspend.conf（忽略挂起键、IdleAction=ignore）；
+      2. mask sleep/suspend/hibernate/hybrid-sleep/suspend-then-hibernate.target；
+      3. 回读配置内容与 mask 符号链接，全部确认才返回 True。
+
+    返回 (ok, msg)：True 已处理 / None 无需处理 / False 失败（警告不阻断）。
+    """
+    src = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                       "services", NO_SUSPEND_CONF_NAME)
+    if not os.path.isfile(src):
+        return False, f"配置源文件缺失: {src}"
+    try:
+        with open(src, "r", encoding="utf-8") as f:
+            want = f.read()
+        conf_changed = False
+        dst_dir = os.path.dirname(NO_SUSPEND_CONF_DST)
+        os.makedirs(dst_dir, exist_ok=True)
+        have = ""
+        if os.path.isfile(NO_SUSPEND_CONF_DST):
+            with open(NO_SUSPEND_CONF_DST, "r", encoding="utf-8") as f:
+                have = f.read()
+        if have != want:
+            tmp = NO_SUSPEND_CONF_DST + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(want)
+                f.flush()
+                os.fsync(f.fileno())
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, NO_SUSPEND_CONF_DST)
+            with open(NO_SUSPEND_CONF_DST, "r", encoding="utf-8") as f:
+                if f.read() != want:
+                    return False, f"写入 {NO_SUSPEND_CONF_DST} 后回读不一致"
+            conf_changed = True
+
+        def _is_masked(target):
+            return _no_suspend_target_masked(target)
+
+        masked = []
+        for target in NO_SUSPEND_TARGETS:
+            if _is_masked(target):
+                continue
+            _rc, _o, err = _run(["systemctl", "mask", target], timeout=30)
+            if not _is_masked(target):
+                return False, f"mask {target} 失败: {err}"
+            masked.append(target)
+        if conf_changed or masked:
+            _run(["systemctl", "daemon-reload"], timeout=30)
+            return True, ("已禁止系统挂起/休眠（logind 配置%s，mask %s）"
+                          % ("已更新" if conf_changed else "无变化",
+                             ",".join(masked) if masked else "无变化"))
+        return None, ""
+    except Exception as e:
+        return False, f"确保禁止挂起配置异常: {e}"
 
 
 def _ensure_rtc_sync_service():
@@ -2029,7 +2188,8 @@ def _kernel_cmdline_backup_dir():
 
 
 def _ensure_kernel_watchdog_cmdline():
-    """启动期幂等自愈（v0.3.1.104 / M173）——让 reboot() 之后硬件看门狗仍保持武装。
+    """启动期幂等自愈（v0.3.1.104 / M173；v0.4.0.5 扩展 NVMe 电源参数）——
+    让 reboot() 之后硬件看门狗仍保持武装，并禁用 NVMe/PCIe 省电导致的 D3cold 挂死。
 
     背景（2026-12-15 23:01 `reboot` 后 57 分钟无响应、只能断电，M173）：
     `sunxi_wdt` probe 调 `watchdog_stop_on_reboot()`，内核据此注册 reboot notifier，
@@ -2038,22 +2198,28 @@ def _ensure_kernel_watchdog_cmdline():
     没有任何东西能复位整机 —— 用户态喂狗窗口只能覆盖 systemd 关机前段。
     内核命令行 `watchdog.stop_on_reboot=0` 会清掉该标志、不注册 notifier。
 
+    背景（v0.4.0.5 / M182）：R9 上 NVMe 盘 APST 100ms 进 PS3/PS4 后 PCIe 链路掉电
+    进入 D3cold，无法回到 D0（`Unable to change power state from D3cold to D0`），
+    控制器失联。内核建议 `nvme_core.default_ps_max_latency_us=0 pcie_aspm=off
+    pcie_port_pm=off`（分别关闭 APST / PCIe ASPM / 端口 runtime PM）。
+
     动作（仅当缺参时执行，幂等）：
       1. 备份 /etc/kernel/cmdline 与 /boot/extlinux/extlinux.conf 到
          `data/backup/kernel-cmdline/<ts>/`；
-      2. cmdline 末尾追加 `watchdog.stop_on_reboot=0`（已存在则只重建 extlinux）；
-      3. 跑 `/usr/sbin/u-boot-update`，**回读** extlinux.conf 的 append 行确认参数在；
+      2. cmdline 末尾追加缺失的参数（`KERNEL_CMDLINE_TOKENS`；已存在则只重建 extlinux）；
+      3. 跑 `/usr/sbin/u-boot-update`，**回读** extlinux.conf 的 append 行确认参数全在；
       4. 任一步失败恢复两个备份并返回 False（警告不阻断启动）。
 
     返回 (ok, msg)：True 已处理 / None 无需处理 / False 失败。
     """
-    token = KERNEL_WATCHDOG_CMDLINE_EXTRA
+    tokens = KERNEL_CMDLINE_TOKENS
     try:
         if not os.path.isfile(KERNEL_CMDLINE_PATH):
             return False, f"找不到 {KERNEL_CMDLINE_PATH}（静态启动参数未知，拒绝改动）"
         with open(KERNEL_CMDLINE_PATH, "r", encoding="utf-8") as f:
             cur = f.read()
-        cmd_has = token in cur.split()
+        cmd_tokens = set(cur.split())
+        cmd_missing = [t for t in tokens if t not in cmd_tokens]
 
         ext_text = ""
         if os.path.isfile(EXTLINUX_CONF_PATH):
@@ -2068,9 +2234,9 @@ def _ensure_kernel_watchdog_cmdline():
                     if ln.strip().startswith("append ")]
 
         old_appends = _append_lines(ext_text)
-        ext_has = bool(old_appends) and all(
-            token in ln.split() for ln in old_appends)
-        if cmd_has and ext_has:
+        ext_missing = [t for t in tokens if not (
+            old_appends and all(t in ln.split() for ln in old_appends))]
+        if not cmd_missing and not ext_missing:
             return None, ""
         if not os.path.isfile(UBOOT_UPDATE_BIN):
             return False, f"缺少 {UBOOT_UPDATE_BIN}，无法重新生成 extlinux.conf"
@@ -2117,8 +2283,8 @@ def _ensure_kernel_watchdog_cmdline():
             return "" if _rollback() else (
                 "；⚠️ 自动回滚未完整生效，请手工核对备份 %s" % bdir)
 
-        if not cmd_has:
-            new_text = cur.rstrip("\r\n") + " " + token + "\n"
+        if cmd_missing:
+            new_text = cur.rstrip("\r\n") + " " + " ".join(cmd_missing) + "\n"
             tmp = KERNEL_CMDLINE_PATH + ".tmp"
             st = os.stat(KERNEL_CMDLINE_PATH)
             with open(tmp, "w", encoding="utf-8") as f:
@@ -2145,12 +2311,12 @@ def _ensure_kernel_watchdog_cmdline():
             new_tokens = set()
             for ln in new_appends:
                 new_tokens.update(ln.split()[1:])
-            ok = bool(new_appends) and all(
-                token in ln.split() for ln in new_appends)
-            if not ok:
+            missing_after = [t for t in tokens if not (
+                new_appends and all(t in ln.split() for ln in new_appends))]
+            if missing_after:
                 return False, (
                     "u-boot-update 后 extlinux.conf 的 append 行仍不含 %s"
-                    "（检查 U_BOOT_PARAMETERS 来源）" % token) + _rb_msg()
+                    "（检查 U_BOOT_PARAMETERS 来源）" % " ".join(missing_after)) + _rb_msg()
             # 旧参数不得被 u-boot-update 悄悄丢掉（实测设备 extlinux 有 cma=128M
             # 而 /etc/kernel/cmdline 没有 —— 直接重生成会把它删掉，必须拦下）
             missing = sorted(old_tokens - new_tokens)
@@ -2161,8 +2327,9 @@ def _ensure_kernel_watchdog_cmdline():
                     % " ".join(missing)) + _rb_msg()
         except Exception as e:
             return False, f"u-boot-update 执行异常: {e}" + _rb_msg()
-        return True, ("已把 %s 写入 %s 并重新生成 extlinux.conf（备份 %s）"
-                      % (token, KERNEL_CMDLINE_PATH, bdir))
+        added = cmd_missing or ext_missing
+        return True, ("已补齐启动参数 %s 并重新生成 extlinux.conf（备份 %s）"
+                      % (" ".join(added), bdir))
     except Exception as e:
         return False, f"kernel cmdline 自愈异常: {e}"
 
@@ -2189,6 +2356,10 @@ def startup_self_heal():
     done, failed = [], []
     for fn in (_disable_legacy_gadget_service, _ensure_usb_guard_service,
                _ensure_kernel_log_service, _ensure_rtc_sync_service,
+               # v0.4.0.5：异常关机后自动采集上一次 boot 日志（独立于版本目录）
+               _ensure_bootlog_service,
+               # v0.4.0.5（M182）：禁止系统挂起/休眠（22 分钟失联的 suspend→resume）
+               _ensure_no_suspend,
                # v0.3.1.96：先让调优配置生效（会 restart journald，顺带重建
                # 可能已 NULL 的 system_journal 句柄），再由 heal 服务做探针收尾
                _ensure_journald_tuning, _ensure_journald_heal_service,

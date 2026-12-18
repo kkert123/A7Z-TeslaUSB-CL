@@ -560,7 +560,11 @@ def list_remote_files(remote_name: str = DEFAULT_REMOTE,
     try:
         target = f"{remote_name}:{remote_path}" if remote_path else f"{remote_name}:"
 
-        cmd = ["rclone", f"--config={RCLONE_CONFIG_FILE}", "--contimeout=10s"]
+        # 2026-12-18：--retries=1 --low-level-retries=1 让远端不可达（如 SMB
+        # no route to host）时快速失败（实测 ~4s）；rclone 默认 10 次指数退避会把
+        # lsjson 拖到 30s+，导致 /api/cloud/status 与 /api/cloud/files 长时间挂起。
+        cmd = ["rclone", f"--config={RCLONE_CONFIG_FILE}", "--contimeout=10s",
+               "--retries=1", "--low-level-retries=1"]
         if max_depth > 0:
             cmd.append(f"--max-depth={max_depth}")
         cmd.append("lsjson")
@@ -848,7 +852,8 @@ def get_remote_usage(remote_name: str = DEFAULT_REMOTE) -> Tuple[bool, dict]:
     """
     try:
         result = subprocess.run(
-            ["rclone", f"--config={RCLONE_CONFIG_FILE}", "--contimeout=5s", "--timeout=15s", "about", f"{remote_name}:"],
+            ["rclone", f"--config={RCLONE_CONFIG_FILE}", "--contimeout=5s", "--timeout=15s",
+             "--retries=1", "--low-level-retries=1", "about", f"{remote_name}:"],
             capture_output=True, text=True, timeout=20,
             env=get_rclone_env(),
         )

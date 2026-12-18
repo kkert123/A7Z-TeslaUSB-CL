@@ -84,29 +84,49 @@ def analytics_page():
 def api_analytics_push_health():
     """推送健康状态 - 读取 push_health.json + sentry.json 配置"""
     try:
-        import os
-        BASE = '/opt/radxa_data/teslausb'
-        PUSH_HEALTH = os.path.join(BASE, 'data', 'push_health.json')
-        SENTRY_CONFIG = os.path.join(BASE, 'config', 'sentry.json')
+        import config as app_config
 
-        # 读取推送历史
-        bots = {}
-        if os.path.exists(PUSH_HEALTH):
-            with open(PUSH_HEALTH, 'r') as f:
-                ph = json.load(f)
-            raw_bots = ph.get('bots', {})
-        else:
+        def _read_bots(path):
+            """容错读取 bots 字典：文件缺失/为空/JSON 损坏均返回 None（不抛异常）。"""
+            try:
+                if not path or not os.path.exists(path):
+                    return None
+                with open(path, 'r', encoding='utf-8') as f:
+                    raw = f.read().strip()
+                if not raw:
+                    return None
+                data = json.loads(raw)
+                if not isinstance(data, dict):
+                    return None
+                bots = data.get('bots', {})
+                return bots if isinstance(bots, dict) else None
+            except Exception:
+                return None
+
+        # 2026-12-18：统一读 config.PUSH_HEALTH_FILE；旧路径 /opt/teslausb-web/data
+        # 作为回退（R5 遗留布局，旧版 weixin_notifier 写在那里）。此前硬编码新路径
+        # 读到 0 字节文件，json.load 抛异常导致接口 500、页面显示「推送数据加载失败」。
+        raw_bots = _read_bots(getattr(app_config, 'PUSH_HEALTH_FILE', ''))
+        if raw_bots is None:
+            raw_bots = _read_bots('/opt/teslausb-web/data/push_health.json')
+        if raw_bots is None:
             raw_bots = {}
+        bots = {}
 
         # 读取配置中的 webhook keys，用于匹配机器人名称
         bot_meta = {}
-        if os.path.exists(SENTRY_CONFIG):
-            with open(SENTRY_CONFIG, 'r') as f:
-                cfg = json.load(f)
-            if cfg.get('wecom_sentry_webhook_key'):
-                bot_meta[cfg['wecom_sentry_webhook_key'][-8:]] = '哨兵事件'
-            if cfg.get('wecom_status_webhook_key'):
-                bot_meta[cfg['wecom_status_webhook_key'][-8:]] = '系统通知'
+        sentry_cfg = getattr(app_config, 'SENTRY_CONFIG_FILE',
+                             '/opt/radxa_data/teslausb/config/sentry.json')
+        try:
+            if os.path.exists(sentry_cfg):
+                with open(sentry_cfg, 'r', encoding='utf-8') as f:
+                    cfg = json.load(f)
+                if cfg.get('wecom_sentry_webhook_key'):
+                    bot_meta[cfg['wecom_sentry_webhook_key'][-8:]] = '哨兵事件'
+                if cfg.get('wecom_status_webhook_key'):
+                    bot_meta[cfg['wecom_status_webhook_key'][-8:]] = '系统通知'
+        except Exception:
+            pass
 
         # 转换数据格式
         for key_suffix, bot in raw_bots.items():

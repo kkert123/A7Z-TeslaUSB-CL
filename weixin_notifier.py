@@ -22,6 +22,7 @@ import base64
 import hashlib
 import logging
 import subprocess
+import tempfile
 import requests
 from pathlib import Path
 from datetime import datetime
@@ -35,8 +36,25 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger('weixin_notifier')
 
 # 推送健康数据目录
-DATA_DIR = "/opt/teslausb-web/data"
+# 2026-12-18：不再硬编码 R5 旧路径 /opt/teslausb-web/data（R9 上统计页读的是
+# config.PUSH_HEALTH_FILE = /opt/radxa_data/teslausb/data/push_health.json，
+# 两边路径不一致导致页面读到 0 字节旧文件报「推送数据加载失败」）。优先
+# WECOM_DATA_DIR 环境变量（config.py 会设置），否则取 config.DATA_DIR。
+def _resolve_data_dir():
+    env = os.environ.get("WECOM_DATA_DIR")
+    if env:
+        return env
+    try:
+        import config as _app_config
+        return _app_config.DATA_DIR
+    except Exception:
+        return "/opt/radxa_data/teslausb/data"
+
+
+DATA_DIR = _resolve_data_dir()
 PUSH_HEALTH_FILE = os.path.join(DATA_DIR, "push_health.json")
+# 历史遗留路径（R5 布局）：仅在当前文件缺失/为空/损坏时读取迁移一次，不再写入
+LEGACY_PUSH_HEALTH_FILE = "/opt/teslausb-web/data/push_health.json"
 
 
 def _exit_node_active() -> bool:
@@ -90,25 +108,70 @@ class PushHealthTracker:
     
     _lock = threading.Lock()
     
+    @staticmethod
+    def _read_json_file(path):
+        """容错读取健康 JSON：文件不存在/为空/损坏/结构不符返回 None。"""
+        try:
+            if not path or not os.path.exists(path):
+                return None
+            with open(path, "r", encoding="utf-8") as f:
+                raw = f.read().strip()
+            if not raw:
+                return None
+            data = json.loads(raw)
+            if not isinstance(data, dict) or not isinstance(data.get("bots"), dict):
+                return None
+            return data
+        except Exception as e:
+            logger.warning(f"读取推送健康数据失败({path}): {e}")
+            return None
+
+    @staticmethod
+    def _write_json_file(path, data):
+        """原子写（同目录 mkstemp + fsync + os.replace），避免掉电/崩溃留下 0 字节文件。"""
+        d = os.path.dirname(path) or "."
+        os.makedirs(d, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=d, prefix=".push_health-", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2, ensure_ascii=False)
+                f.flush()
+                os.fsync(f.fileno())
+            try:
+                os.chmod(tmp, 0o644)
+            except OSError:
+                pass
+            os.replace(tmp, path)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+
     @classmethod
     def _load_health_data(cls) -> dict:
-        """加载健康数据"""
-        if not os.path.exists(PUSH_HEALTH_FILE):
-            return {"bots": {}}
-        try:
-            with open(PUSH_HEALTH_FILE, "r") as f:
-                return json.load(f)
-        except Exception as e:
-            logger.warning(f"加载推送健康数据失败: {e}")
-            return {"bots": {}}
-    
+        """加载健康数据；当前文件缺失/为空/损坏时从旧路径迁移一次。"""
+        data = cls._read_json_file(PUSH_HEALTH_FILE)
+        if data is not None:
+            return data
+        legacy = cls._read_json_file(LEGACY_PUSH_HEALTH_FILE)
+        if legacy is not None:
+            try:
+                cls._write_json_file(PUSH_HEALTH_FILE, legacy)
+                logger.info(
+                    f"推送健康数据已从旧路径迁移: {LEGACY_PUSH_HEALTH_FILE} -> {PUSH_HEALTH_FILE}"
+                )
+            except Exception as e:
+                logger.warning(f"推送健康数据迁移失败: {e}")
+            return legacy
+        return {"bots": {}}
+
     @classmethod
     def _save_health_data(cls, data: dict):
-        """保存健康数据"""
+        """保存健康数据（原子写）"""
         try:
-            os.makedirs(DATA_DIR, exist_ok=True)
-            with open(PUSH_HEALTH_FILE, "w") as f:
-                json.dump(data, f, indent=2, ensure_ascii=False)
+            cls._write_json_file(PUSH_HEALTH_FILE, data)
         except Exception as e:
             logger.warning(f"保存推送健康数据失败: {e}")
     

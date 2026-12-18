@@ -18,6 +18,9 @@ import unittest
 import upgrade_service as us
 
 TOKEN = "watchdog.stop_on_reboot=0"
+NVME_TOKENS = ("nvme_core.default_ps_max_latency_us=0", "pcie_aspm=off", "pcie_port_pm=off")
+ALL_TOKENS = (TOKEN,) + NVME_TOKENS
+TOKENS_TEXT = " ".join(ALL_TOKENS)
 OLD_CMD = ("root=UUID=abc console=ttyAS0,115200 rootwait mac_addr=${mac} "
            "cma=128M quiet loglevel=4")
 
@@ -76,9 +79,9 @@ class TestKernelWatchdogCmdline(unittest.TestCase):
 
     def test_already_ok_is_noop(self):
         with open(self.cmd, "w") as f:
-            f.write(OLD_CMD + " " + TOKEN + "\n")
+            f.write(OLD_CMD + " " + TOKENS_TEXT + "\n")
         with open(self.ext, "w") as f:
-            f.write(self._ext_for(OLD_CMD + " " + TOKEN))
+            f.write(self._ext_for(OLD_CMD + " " + TOKENS_TEXT))
         us._run = self._make_runner()
         ok, msg = us._ensure_kernel_watchdog_cmdline()
         self.assertIsNone(ok, msg)
@@ -91,10 +94,11 @@ class TestKernelWatchdogCmdline(unittest.TestCase):
         self.assertEqual(len(self.calls), 1)
         self.assertEqual(self.calls[0][0], [self.uboot])
         new = self._rd(self.cmd)
-        self.assertTrue(new.endswith(" cma=128M quiet loglevel=4 " + TOKEN + "\n"))
+        self.assertTrue(new.endswith(" cma=128M quiet loglevel=4 " + TOKENS_TEXT + "\n"))
         self.assertIn("mac_addr=${mac}", new, "原参数必须保留")
-        self.assertEqual(new.count(TOKEN), 1)
-        self.assertIn(TOKEN, self._rd(self.ext))
+        for t in ALL_TOKENS:
+            self.assertEqual(new.count(t), 1)
+            self.assertIn(t, self._rd(self.ext))
         # 备份存在
         bdir = os.path.join(us.config.DATA_DIR, "backup", "kernel-cmdline")
         stamps = os.listdir(bdir)
@@ -105,14 +109,15 @@ class TestKernelWatchdogCmdline(unittest.TestCase):
 
     def test_cmd_has_but_ext_missing_regenerates_only(self):
         with open(self.cmd, "w") as f:
-            f.write(OLD_CMD + " " + TOKEN + "\n")
+            f.write(OLD_CMD + " " + TOKENS_TEXT + "\n")
         before = self._rd(self.cmd)
         us._run = self._make_runner()
         ok, msg = us._ensure_kernel_watchdog_cmdline()
         self.assertIs(ok, True, msg)
         self.assertEqual(self._rd(self.cmd), before, "cmdline 不应被重写")
         self.assertEqual(len(self.calls), 1)
-        self.assertIn(TOKEN, self._rd(self.ext))
+        for t in ALL_TOKENS:
+            self.assertIn(t, self._rd(self.ext))
 
     def test_uboot_update_failure_rolls_back(self):
         us._run = self._make_runner(rc=2)
@@ -170,7 +175,7 @@ class TestKernelWatchdogCmdline(unittest.TestCase):
         params = " ".join(t for t in OLD_CMD.split()
                           if not t.startswith("root="))
         with open(self.cmd, "w") as f:
-            f.write(OLD_CMD + " " + TOKEN + "\n")
+            f.write(OLD_CMD + " " + TOKENS_TEXT + "\n")
         with open(self.ext, "w") as f:
             f.write("default l0\n\nlabel l0\n\tappend root=UUID=abc %s\n\n"
                     "label l0r\n\tappend root=UUID=abc %s single\n" % (params, params))
@@ -179,6 +184,21 @@ class TestKernelWatchdogCmdline(unittest.TestCase):
         self.assertIs(ok, True, msg)
         self.assertEqual(len(self.calls), 1,
                          "任一个 label 缺 token 就必须重建（不能 any 跳过）")
+
+    def test_only_nvme_missing_appends_nvme(self):
+        # 设备已带 watchdog 参数但缺 NVMe 三参数（v0.4.0.5 场景）→ 只补缺失项
+        with open(self.cmd, "w") as f:
+            f.write(OLD_CMD + " " + TOKEN + "\n")
+        with open(self.ext, "w") as f:
+            f.write(self._ext_for(OLD_CMD + " " + TOKEN))
+        us._run = self._make_runner()
+        ok, msg = us._ensure_kernel_watchdog_cmdline()
+        self.assertIs(ok, True, msg)
+        new = self._rd(self.cmd)
+        self.assertEqual(new.count(TOKEN), 1)
+        for t in NVME_TOKENS:
+            self.assertIn(t, new)
+            self.assertIn(t, self._rd(self.ext))
 
 
 if __name__ == "__main__":
