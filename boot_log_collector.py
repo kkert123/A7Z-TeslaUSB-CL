@@ -10,9 +10,10 @@
   2) 异常时，把上一次 boot 的 journal / kernel / err 与本次启动的关键状态
      落盘到 /opt/radxa_data/boot_logs/bootlog-<上次boot_id前8位>-<时间>/。
   3) 同时统计上一次 boot 的 monotonic 与 wall 时间差并写入 summary.txt，并检索
-     显式挂起标记（`PM: suspend` / `systemd-sleep` / `tailscaled ... slept`）：
-     A7Z 无 RTC，冷启动后 NTP 校时会让 wall 时钟大幅跳变，因此只有出现显式
-     挂起标记才判 suspend_suspected=True，wall/monotonic 差值仅作参考信息。
+     内核/systemd 的显式挂起标记（`PM: suspend` / `systemd-sleep`）：
+     A7Z 无 RTC，冷启动后 NTP 校时会让 wall 时钟前跳，连 tailscaled 也会误报
+     `time jump detected (slept ...)`；因此只有内核/systemd 显式标记才判
+     suspend_suspected=True，wall/monotonic 差值与 tailscaled 线索仅作参考。
   4) 同一 boot_id 只处理一次（.state.json 原子写）；最多保留 20 份采集结果。
 
 只依赖 Python 3 标准库与系统自带 journalctl / systemctl；任何失败都不影响启动
@@ -46,11 +47,15 @@ CLEAN_MARKERS = (
 # 注意：A7Z 无 RTC 电池，冷启动后 NTP 校时会让 wall 时钟大幅跳变 → 不能仅凭差值判挂起。
 TIME_JUMP_THRESHOLD_SEC = 60
 
-# 显式挂起/恢复标记（journalctl -g 正则）；命中任一才判 suspend_suspected=True
+# 显式挂起/恢复标记（journalctl -g 正则）：只认内核/systemd 的挂起标记。
+# 注意：不能把 tailscaled 的 `time jump detected (slept ...)` 当挂起判据 ——
+# A7Z 无 RTC，NTP 校时造成 wall 时钟前跳时 tailscaled 也会报 slept（实测 boot -1
+# 被误报 slept 2m10s），只能作为时间跳变的辅助线索。
 SUSPEND_MARKER_REGEX = (
     "PM: suspend (entry|exit)|systemd-sleep|systemd-suspend|"
-    "time jump detected \\(slept|Suspending system"
+    "Suspending system|Reached target sleep"
 )
+TIME_JUMP_MARKER_REGEX = "time jump detected \\(slept"
 
 
 def _run(cmd, timeout=30):
@@ -179,18 +184,25 @@ def detect_time_jump(boot_idx):
     }
 
 
-def find_suspend_markers(boot_idx, timeout=25):
-    """检索某次 boot 中显式的 suspend/resume 日志标记。
-
-    返回 (markers, err)：markers 为匹配到的日志行（最多 20 行）；err 为读取错误。
-    """
+def _find_markers(boot_idx, regex, timeout=25):
+    """检索某次 boot 中匹配 regex 的日志行，返回 (lines[:20], err)。"""
     rc, out, err = _run(
         ["journalctl", "-b", str(boot_idx), "--no-pager", "-o", "short-iso",
-         "-g", SUSPEND_MARKER_REGEX], timeout=timeout)
+         "-g", regex], timeout=timeout)
     if rc != 0:
         return [], (err or out).strip()
     lines = [ln for ln in out.splitlines() if ln.strip()]
     return lines[:20], ""
+
+
+def find_suspend_markers(boot_idx, timeout=25):
+    """检索某次 boot 中显式的内核/systemd suspend/resume 日志标记。"""
+    return _find_markers(boot_idx, SUSPEND_MARKER_REGEX, timeout=timeout)
+
+
+def find_time_jump_markers(boot_idx, timeout=25):
+    """检索 tailscaled 的 time jump 日志（仅辅助线索，不单独判 suspend）。"""
+    return _find_markers(boot_idx, TIME_JUMP_MARKER_REGEX, timeout=timeout)
 
 
 def _find_shutdown_trace_tail(n=2000):
@@ -310,11 +322,14 @@ def collect(out_dir, dry_run=False):
     clean, marker = classify_prev_boot(tail)
     jump = detect_time_jump(prev_idx)
     suspend_markers, suspend_err = find_suspend_markers(prev_idx)
+    timejump_markers, timejump_err = find_time_jump_markers(prev_idx)
     suspend_suspected = bool(suspend_markers)
 
-    print("[bootlog] 上一次 boot=%s span=%s clean=%s marker=%s time_excess=%ss suspend=%s markers=%d"
+    print("[bootlog] 上一次 boot=%s span=%s clean=%s marker=%s time_excess=%ss "
+          "suspend=%s markers=%d timejump_markers=%d"
           % (prev_id[:8], prev["span"], clean, marker,
-             jump.get("excess_sec"), suspend_suspected, len(suspend_markers)))
+             jump.get("excess_sec"), suspend_suspected,
+             len(suspend_markers), len(timejump_markers)))
 
     if clean:
         if not dry_run:
@@ -326,6 +341,7 @@ def collect(out_dir, dry_run=False):
                 "time_jump_excess_sec": jump.get("excess_sec"),
                 "suspend_suspected": suspend_suspected,
                 "suspend_markers": len(suspend_markers),
+                "tailscaled_time_jump_markers": len(timejump_markers),
             })
         return 0
 
@@ -392,14 +408,19 @@ def collect(out_dir, dry_run=False):
     summary.append("time_jump_excess_sec: %s" % jump.get("excess_sec"))
     summary.append("suspend_markers_found: %d" % len(suspend_markers))
     summary.append("suspend_marker_error: %s" % (suspend_err or "none"))
+    summary.append("tailscaled_time_jump_markers: %d" % len(timejump_markers))
+    summary.append("tailscaled_time_jump_error: %s" % (timejump_err or "none"))
     summary.append("suspend_suspected: %s" % suspend_suspected)
     if suspend_suspected:
-        summary.append("  note: explicit suspend/resume markers found in previous boot:")
+        summary.append("  note: explicit kernel/systemd suspend markers found in previous boot:")
         summary.extend("  " + ln for ln in suspend_markers)
     elif jump.get("excess_sec") is not None and jump.get("excess_sec") > TIME_JUMP_THRESHOLD_SEC:
-        summary.append("  note: wall/monotonic difference > %ss but no explicit suspend markers "
-                       "-> likely NTP clock step on RTC-less board (not suspend)"
+        summary.append("  note: wall/monotonic difference > %ss but no kernel/systemd suspend "
+                       "markers -> likely NTP clock step on RTC-less board (not definitive suspend)"
                        % TIME_JUMP_THRESHOLD_SEC)
+        if timejump_markers:
+            summary.append("  tailscaled time-jump lines (auxiliary only, NTP step also triggers):")
+            summary.extend("  " + ln for ln in timejump_markers)
     summary.append("")
     summary.append("previous boot last 20 lines:")
     summary.append("\n".join(tail.splitlines()[-20:]))
@@ -418,6 +439,7 @@ def collect(out_dir, dry_run=False):
         "time_jump_excess_sec": jump.get("excess_sec"),
         "suspend_suspected": suspend_suspected,
         "suspend_markers": len(suspend_markers),
+        "tailscaled_time_jump_markers": len(timejump_markers),
     })
     print("[bootlog] 已采集异常关机日志到 %s" % target)
     return 0
