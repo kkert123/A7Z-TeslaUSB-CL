@@ -91,9 +91,17 @@ def infer_folder_type(event_path: str) -> str:
         return basename
     return 'SentryClips'  # 默认
 
-# 字体路径
-_FONT_CN = '/usr/share/fonts/truetype/custom/simhei.ttf'
+# 字体路径（v0.4.0.x：R9 镜像不再自带 simhei，按候选列表取第一个存在的 CJK 字体；
+# 全缺时退回 DejaVu —— 无 CJK 字形，中文会显示方块，至少不抛异常）
 _FONT_EN = '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf'
+_CN_FONT_CANDIDATES = [
+    '/usr/share/fonts/truetype/custom/simhei.ttf',
+    '/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf',
+    '/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc',
+    '/usr/share/fonts/truetype/wqy/wqy-microhei.ttc',
+    '/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc',
+]
+_FONT_CN = next((p for p in _CN_FONT_CANDIDATES if os.path.exists(p)), _FONT_EN)
 
 # MP4 ftyp 魔数签名
 MP4_FTYP_SIGNATURE = b'ftyp'

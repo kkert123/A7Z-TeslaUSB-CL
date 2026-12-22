@@ -70,6 +70,13 @@ STARTUP_GRACE_SECONDS = 30
 # 为什么不放宽超时：本机 `/sys/class/watchdog/watchdog0/` **没有** timeout/max_timeout
 # 属性，sunxi_wdt 的 WDT_MAX_TIMEOUT=16，WDIOC_SETTIMEOUT(>16) 必返 EINVAL ——
 # 那会静默退回 magic close，等于本特性从未生效（交叉审查指出，已实测确认属性缺失）。
+#
+# v0.4.0.7 / B（2026-12-18 两次「页面重启成功」取证后改）：子进程收到 SIGTERM
+# **不再退出**，只把 `_shutdown_stop_feed` 置位让 `_feed_loop` 立刻停喂，进程带
+# 打开的 fd 驻留等硬件复位。实测两次重启都在 SIGTERM 后恰好 16s 被看门狗复位
+# （16:43:14→16:43:30、16:52:06→16:52:22，内核均打印 `watchdog did not stop!`），
+# 说明 close 路径眼下靠着 WDIOF_MAGICCLOSE 没 disarm；改成驻留后彻底不依赖它，
+# 并让 systemd-shutdown 停在 `Waiting for process`，不进入可能停表的 reboot(2) 阶段。
 SHUTDOWN_FEED_SECONDS = 60
 
 
@@ -231,6 +238,10 @@ class HardwareWatchdog:
         self._want_reboot = False
         # v0.3.1.101 / M169：关机喂狗子进程只允许 fork 一次（幂等闩锁）
         self._shutdown_feeder_spawned = False
+        # 关机喂狗子进程收到 SIGTERM 后只「停喂」、不退出、不关 fd（见 _shutdown_feeder_hold）
+        self._shutdown_stop_feed = False
+        # 收到的信号编号（信号处理器只置标记，日志在 _shutdown_feeder_child_main 里打）
+        self._shutdown_signal = None
         # v0.3.1.101 / M170：恢复推送降噪（上次推送时刻 / 配置缓存 / 明细限速）
         self._net_push_last_at = 0.0
         self._net_push_cfg_cache = None
@@ -337,9 +348,16 @@ class HardwareWatchdog:
             return False
 
     def _feed_loop(self, seconds: float) -> None:
-        """在 seconds 内持续喂狗；失败即止（**不**解除武装）。"""
+        """在 seconds 内持续喂狗；失败即止（**不**解除武装）。
+
+        `_shutdown_stop_feed` 置位（子进程收到 SIGTERM）后**立刻**停止喂狗：
+        不再等满窗口，把 16s 倒计时交还硬件。`time.sleep(2)` 被信号打断后按
+        PEP 475 会睡完剩余时间，所以最坏延迟 ≤2s（相对 16s 超时仍有余量）。
+        """
         end = time.monotonic() + seconds
         while time.monotonic() < end:
+            if self._shutdown_stop_feed:
+                return
             if not self.pet_watchdog():
                 break
             time.sleep(2)
@@ -381,20 +399,25 @@ class HardwareWatchdog:
         _exit_child(0)
 
     def _shutdown_feeder_child_main(self) -> None:
-        """关机喂狗子进程主体（fork 后在子进程内执行，v0.3.1.104 / M173 修订）。
+        """关机喂狗子进程主体（fork 后在子进程内执行，v0.4.0.7 / B 修订）。
 
-        SIGTERM 不再忽略：systemd-shutdown 在第一次 sync 之后会向所有剩余进程
-        broadcast SIGTERM —— 收到即停止喂狗并退出，把 16s 倒计时交还硬件
-        （同时解除旧设计让**每次正常重启多等 61s** 的阻塞，实测 23:01:06→23:02:07）。
+        B：收到 SIGTERM（systemd-shutdown 的 broadcast）后**不再退出** —— 只把
+        `_shutdown_stop_feed` 置位让 `_feed_loop` 立刻停喂，进程带着打开的
+        `/dev/watchdog` fd 驻留到硬件复位（`_shutdown_feeder_hold`）。两个理由：
+          · 退出 = close fd，只能靠「sunxi_wdt 带 WDIOF_MAGICCLOSE、未写 `V`
+            时 watchdog_release 打印 `watchdog did not stop!` 并保持武装」这一
+            驱动语义（16:43/16:52 实测退出后确实 16s 才复位）；驻留 fd 打开则
+            完全不依赖它（nowayout/驱动选项一变就静默 disarm 的风险归零）。
+          · 驻留让 systemd-shutdown 停在 `Waiting for process: ...`（16:52 实测），
+            不会走进 umount / reboot(2) 这些可能停掉看门狗的阶段（14:15 卡死即无复位）。
         SIGINT/SIGHUP 仍忽略：避免子进程再次进入 handle_stop_signal 又 fork 一代。
         """
         def _on_term(signum, _frame):
-            try:
-                logger.warning("喂狗子进程收到信号 %s：systemd-shutdown 已接管，"
-                               "停止喂狗并退出（由硬件看门狗 16s 倒计时接管）", signum)
-            except Exception:            # noqa: BLE001
-                pass
-            _exit_child(0)
+            # B（v0.4.0.7）：收到 SIGTERM 只停喂、不退出 —— 进程保持存活且 fd 不关闭，
+            # 不依赖「close 不 disarm」的驱动语义；同时挡住 systemd-shutdown 继续往下走。
+            # 信号处理器内只置 Python 原子标记（不做 logger/IO，避免在 handler 里阻塞/死锁）。
+            self._shutdown_stop_feed = True
+            self._shutdown_signal = signum
 
         _sig = getattr(signal, "SIGTERM", None)
         if _sig is not None:
@@ -417,9 +440,15 @@ class HardwareWatchdog:
                 pass
         try:
             self._feed_loop(self.SHUTDOWN_FEED_SECONDS)
-            logger.warning("关机喂狗窗口结束（%.0fs），子进程退出且**不**解除武装"
-                           "（若仍卡死，16s 后由硬件看门狗复位）",
-                           self.SHUTDOWN_FEED_SECONDS)
+            if self._shutdown_stop_feed:
+                logger.warning("喂狗子进程收到信号 %s：systemd-shutdown 已接管，"
+                               "立即停止喂狗但**保持进程存活、不关闭 watchdog fd**"
+                               "（fd 保持打开，不依赖 close 语义；约 16s 后硬件看门狗复位整机）",
+                               self._shutdown_signal)
+            else:
+                logger.warning("关机喂狗窗口结束（%.0fs），子进程停止喂狗并驻留"
+                               "且**不**解除武装（若仍卡死，16s 后由硬件看门狗复位）",
+                               self.SHUTDOWN_FEED_SECONDS)
             # 硬复位会丢 page cache：把本次判断与日志刷盘，保证事后可查
             try:
                 os.sync()
@@ -427,6 +456,13 @@ class HardwareWatchdog:
                 pass
         except Exception:                # noqa: BLE001
             pass
+        # 关键：停喂后进程一直活着、fd 一直开着，等硬件复位（不再 _exit_child）
+        self._shutdown_feeder_hold()
+
+    def _shutdown_feeder_hold(self) -> None:
+        """停喂后驻留：不退出、不 close、不 magic close（离线测试可覆写为空）。"""
+        while True:
+            time.sleep(3600)
 
     def feed_through_shutdown(self, signum) -> None:
         """关机期间继续喂狗；窗口结束后**不解除武装**，留给硬件兜底。"""
@@ -441,7 +477,9 @@ class HardwareWatchdog:
         if self._spawn_shutdown_feeder():
             return
         self._feed_loop(feed_s)
-        logger.warning("关机喂狗窗口结束，退出且**不**解除武装（留给硬件兜底）")
+        logger.warning("关机喂狗窗口结束，退出且**不**解除武装"
+                       "（无 fork 平台的退化路径，fd 随进程退出而被 close；"
+                       "Linux 上走 fork 子进程驻留路径）")
         try:
             os.sync()
         except Exception:                # noqa: BLE001

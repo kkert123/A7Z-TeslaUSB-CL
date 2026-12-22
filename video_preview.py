@@ -29,6 +29,28 @@ import tempfile
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger('video_preview')
 
+# 中文字体候选路径（按优先级）：R9 镜像不再自带 simhei / DroidSans，
+# 依次回退到 fonts-droid-fallback / wqy / noto；全缺时才会落到无 CJK 字形的拉丁字体
+_CN_FONT_CANDIDATES = [
+    '/usr/share/fonts/truetype/custom/simhei.ttf',
+    '/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf',
+    '/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc',
+    '/usr/share/fonts/truetype/wqy/wqy-microhei.ttc',
+    '/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc',
+]
+_EN_FONT_PATH = '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf'
+
+
+def _resolve_cn_font_path() -> Optional[str]:
+    """返回第一个实际存在的中文字体路径；都没有时告警并返回 None。"""
+    for p in _CN_FONT_CANDIDATES:
+        if os.path.exists(p):
+            return p
+    logger.warning("未找到中文字体（%s 均不存在），中文水印/标签会显示为方块；"
+                   "请安装 fonts-droid-fallback 或 fonts-wqy-zenhei",
+                   ", ".join(_CN_FONT_CANDIDATES))
+    return None
+
 
 class VideoInfo:
     """视频信息数据类"""
@@ -120,34 +142,54 @@ class VideoPreviewGenerator:
         
         # 查找可用字体
         self._font = None
+        self._cn_font_path = None
         self._load_font()
         
         logger.info("视频预览生成器初始化完成")
     
     def _load_font(self):
-        """加载字体"""
-        font_paths = [
-            self.font_path,
-            Path('/usr/share/fonts/truetype/custom/simhei.ttf'),  # 黑体 (A7Z 中文首选)
-            Path('/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf'),  # DroidSans (中文)
-            Path('/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc'),  # 文泉驿
-            Path('/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf'),  # DejaVu
-            Path('/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf'),  # Liberation
-            Path('/usr/share/fonts/truetype/freefont/FreeSans.ttf'),  # FreeFont
+        """加载字体：优先中文字体，其次拉丁字体，最后才退回 Pillow 默认字体。"""
+        cn_path = None
+        if self.font_path and Path(self.font_path).exists():
+            cn_path = str(self.font_path)
+        else:
+            cn_path = _resolve_cn_font_path()
+        self._cn_font_path = cn_path
+
+        font_paths = []
+        if cn_path:
+            font_paths.append(cn_path)
+        font_paths += [
+            _EN_FONT_PATH,  # DejaVu
+            '/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf',  # Liberation
+            '/usr/share/fonts/truetype/freefont/FreeSans.ttf',  # FreeFont
         ]
-        
+
         for font_path in font_paths:
-            if font_path and font_path.exists():
+            if font_path and Path(font_path).exists():
                 try:
                     self._font = ImageFont.truetype(str(font_path), 24)
                     logger.info(f"加载字体: {font_path}")
                     return
                 except Exception as e:
                     logger.debug(f"字体加载失败: {font_path} - {e}")
-        
+
         # 使用默认字体
         self._font = ImageFont.load_default()
         logger.warning("使用默认字体，中文可能显示异常")
+
+    def _load_cn_font(self, size: int):
+        """加载指定字号的中文字体；中文字体不可用时才退回拉丁字体/默认字体。"""
+        path = self._cn_font_path
+        if path:
+            try:
+                return ImageFont.truetype(str(path), size)
+            except Exception as e:
+                logger.debug(f"中文字体加载失败: {path} - {e}")
+        try:
+            return ImageFont.truetype(_EN_FONT_PATH, size)
+        except Exception:
+            return self._font or ImageFont.load_default()
     
     def extract_frame(self, video_path: Path, timestamp: str = "00:00:05",
                       output_path: Optional[Path] = None) -> Optional[Path]:
@@ -571,15 +613,9 @@ class VideoPreviewGenerator:
                             frame_img = frame_img.resize((cell_w, cell_h), Image.Resampling.LANCZOS)
                         grid.paste(frame_img, (x, y))
 
-                        # 摄像头标签 - 在原始尺寸上绘制
-                        label_font_size = max(24, cell_h // 25)
-                        try:
-                            label_font = ImageFont.truetype(
-                                '/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf',
-                                label_font_size
-                            )
-                        except Exception:
-                            label_font = self._font or ImageFont.load_default()
+                        # 摄像头标签 - 在原始尺寸上绘制（2026-12-22 用户要求回原样式：
+                        # 固定 24px，恢复 R5 字体回退到 self._font 24px 时的观感，不再按 cell_h 放大）
+                        label_font = self._load_cn_font(24)
 
                         label_text = cam_label
                         bbox = draw.textbbox((0, 0), label_text, font=label_font)
@@ -604,12 +640,7 @@ class VideoPreviewGenerator:
                     else:
                         # 缺失摄像头 - 绘制占位符
                         draw.rectangle([x, y, x + cell_w, y + cell_h], fill=(50, 50, 50))
-                        try:
-                            ph_font = ImageFont.truetype(
-                                '/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf', 28
-                            )
-                        except Exception:
-                            ph_font = self._font or ImageFont.load_default()
+                        ph_font = self._load_cn_font(24)
                         draw.text((x + cell_w // 2 - 40, y + cell_h // 2 - 14),
                                   '无数据', fill=(120, 120, 120), font=ph_font)
 
@@ -630,17 +661,15 @@ class VideoPreviewGenerator:
                 if location and str(location).strip().lower() not in ('home', 'away', 'unknown'):
                     watermark_lines.append(str(location).strip())
 
-                # 时间数字用 DejaVu（笔画清晰），中文位置用 DroidSans
+                # 时间数字用 DejaVu（笔画清晰），中文位置用中文字体；
+                # 两者独立回退，避免中文字体缺失时把时间字体一起降级。
+                # 2026-12-22 用户要求回原样式：24px（R5 旧版字体回退到 self._font 24px
+                # 时的实际水印大小；36px 是字体修好后暴露出的"设计字号"，偏大）
                 try:
-                    time_font = ImageFont.truetype(
-                        '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf', 36
-                    )
-                    cn_font = ImageFont.truetype(
-                        '/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf', 36
-                    )
+                    time_font = ImageFont.truetype(_EN_FONT_PATH, 24)
                 except Exception:
                     time_font = self._font or ImageFont.load_default()
-                    cn_font = time_font
+                cn_font = self._load_cn_font(24)
 
                 wm_margin = 16
                 wm_padding = 10

@@ -134,6 +134,8 @@ def run_child(grace=0.05, feed_fn=None, feed_done=0.0):
         w._feed_loop = lambda s: feed_fn(handlers)
     else:
         w._feed_loop = lambda s: (ev.append('feed'), time.sleep(feed_done))
+    # B（v0.4.0.7）：停喂后子进程会驻留不退出；离线测试覆写为空（否则测试挂住）
+    w._shutdown_feeder_hold = lambda: ev.append('hold')
     raised = None
     try:
         try:
@@ -148,10 +150,10 @@ def run_child(grace=0.05, feed_fn=None, feed_done=0.0):
     return w, ev, handlers, ignored, raised
 
 
-# 正常路径：喂满窗口后退出（不 magic close）
+# 正常路径：喂满窗口后停喂并驻留（不退出、不 magic close）
 w, ev, handlers, ignored, raised = run_child(grace=0.01)
-check('子进程：窗口结束正常退出（不 magic close）',
-      raised is None and 'feed' in ev and 'close' not in ev)
+check('子进程：窗口结束停喂并驻留（不退出，不 magic close）',
+      raised is None and 'feed' in ev and 'hold' in ev and 'close' not in ev)
 check('子进程：安装了 SIGTERM 处理器（不再 SIG_IGN）',
       getattr(hw.signal, 'SIGTERM', None) in handlers)
 check('子进程：SIGINT 仍忽略（避免再 fork 一代）',
@@ -160,13 +162,22 @@ if getattr(hw.signal, 'SIGHUP', None) is not None:
     check('子进程：SIGHUP 仍忽略',
           getattr(hw.signal, 'SIGHUP', None) in ignored)
 
-# 收到 SIGTERM（systemd-shutdown broadcast）→ 立即退出，不等 60s 窗口
+# 收到 SIGTERM（systemd-shutdown broadcast）→ B：只停喂、不退出、不 close
 t0 = time.monotonic()
 w, ev, handlers, ignored, raised = run_child(
     grace=30, feed_fn=lambda hs: hs[getattr(hw.signal, 'SIGTERM')](15, None))
-check('子进程：收到 SIGTERM 立即退出，不等喂狗窗口',
-      isinstance(raised, _ChildExit) and (time.monotonic() - t0) < 1.0)
-check('子进程：SIGTERM 退出不 magic close', 'close' not in ev)
+check('子进程：收到 SIGTERM **不退出**（fd 保持打开）',
+      raised is None and 'hold' in ev and (time.monotonic() - t0) < 1.0)
+check('子进程：收到 SIGTERM 置位停止喂狗标记', w._shutdown_stop_feed is True)
+check('子进程：SIGTERM 不 magic close', 'close' not in ev)
+
+# _feed_loop：停喂标记置位后立即返回，不再 pet
+w, ev = make(grace=5)
+w._shutdown_stop_feed = True
+t0 = time.monotonic()
+w._feed_loop(5)
+check('_feed_loop：停喂标记置位后立即返回且不再喂狗',
+      (time.monotonic() - t0) < 0.5 and 'feed' not in ev)
 
 # ── 5. 常量合理性 ──
 check('喂狗窗口 > 0 且不超 2 分钟', 0 < hw.SHUTDOWN_FEED_SECONDS <= 120)
