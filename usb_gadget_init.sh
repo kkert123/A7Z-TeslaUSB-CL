@@ -25,15 +25,42 @@ yellow() { echo -e "\e[33m$*\e[0m"; }
 red()    { echo -e "\e[31m$*\e[0m"; }
 die()    { red "X 致命错误: $*"; exit 1; }
 
+# 该 UDC 是否被 tesla_usb 以外的 configfs gadget 占用（正常只有 tesla_usb 一个）
+_udc_busy_elsewhere() {
+    local u="$1" f g
+    for f in /sys/kernel/config/usb_gadget/*/UDC; do
+        [ -f "$f" ] || continue
+        g="${f%/UDC}"; g="${g##*/}"
+        [ "$g" = "$GADGET_NAME" ] && continue
+        [ "$(cat "$f" 2>/dev/null | tr -d '[:space:]')" = "$u" ] && return 0
+    done
+    return 1
+}
+
 get_udc() {
+    # 车机口优先：名字含 *xhci*（dwc3），**不再用 state=="not attached" 过滤**（M188）。
+    # 实测：dwc3 UDC 解绑后 state 残留 configured、随后呈 default，永远 != "not attached"；
+    # 旧逻辑切回 Present 时必然跳过 xhci，误选 4100000.udc-controller（sunxi USB2 UDC，
+    # 非车机口）→ 车机识别不到；usb_guard 又基于同一错 UDC 自愈（L1 空转 / L2 restart
+    # 再选错）→ 150s 后 L3 硬复位。只有开机首次（dwc3 刚注册、state 恰为 not attached）
+    # 才选得对，所以此前只在「Edit → Present」切换时复现（2026-12-31）。
+    local name state
     for name in $(ls -1 /sys/class/udc/ 2>/dev/null); do
-        state=$(cat /sys/class/udc/$name/state 2>/dev/null)
-        [ "$state" = "not attached" ] || continue
-        [[ "$name" == *xhci* ]] && { echo "$name"; return 0; }
+        case "$name" in *xhci*|*dwc3*) ;; *) continue ;; esac
+        if _udc_busy_elsewhere "$name"; then
+            echo "    跳过被其它 gadget 占用的 UDC: $name" >&2
+            continue
+        fi
+        echo "$name"; return 0
     done
     for name in $(ls -1 /sys/class/udc/ 2>/dev/null); do
-        state=$(cat /sys/class/udc/$name/state 2>/dev/null)
+        _udc_busy_elsewhere "$name" && continue
+        state=$(cat "/sys/class/udc/$name/state" 2>/dev/null)
         [ "$state" = "not attached" ] && { echo "$name"; return 0; }
+    done
+    for name in $(ls -1 /sys/class/udc/ 2>/dev/null); do
+        _udc_busy_elsewhere "$name" && continue
+        echo "$name"; return 0
     done
     return 1
 }

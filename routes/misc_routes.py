@@ -1,4 +1,4 @@
-import os, json, time, subprocess, threading
+import os, json, time, re, subprocess, threading
 from datetime import datetime
 from flask import current_app, Blueprint, render_template, request, jsonify, Response, send_file, send_from_directory, redirect, url_for
 from app_state import state
@@ -256,6 +256,15 @@ def switch_mode():
 
         if result.returncode == 0:
             current_app.logger.info(f"✅ 成功切换到 {mode_name}")
+            # 记录脚本 stdout 关键行（M188：曾静默绑错 UDC，需能见「选中: X」）
+            try:
+                _out = re.sub(r"\x1b\[[0-9;]*m", "", result.stdout or "")
+                _key = [ln.strip() for ln in _out.splitlines()
+                        if ("选中:" in ln or "已激活" in ln)]
+                if _key:
+                    current_app.logger.info("切换脚本要点: " + " | ".join(_key[-4:]))
+            except Exception as _e:
+                current_app.logger.debug(f"解析切换脚本输出失败: {_e}")
 
             # 写入模式标志文件（让 get_mode_status() 能读到新状态）
             try:

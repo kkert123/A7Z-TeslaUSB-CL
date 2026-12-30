@@ -88,7 +88,8 @@ logger = logging.getLogger("USBGuard")
 
 # ── 路径常量 ──
 GADGET_NAME = "tesla_usb"
-GADGET_DIR = "/sys/kernel/config/usb_gadget/" + GADGET_NAME
+GADGET_BASE_DIR = "/sys/kernel/config/usb_gadget"
+GADGET_DIR = GADGET_BASE_DIR + "/" + GADGET_NAME
 UDC_FILE = GADGET_DIR + "/UDC"
 UDC_CLASS_DIR = "/sys/class/udc"
 GADGET_INIT_SCRIPT = "/opt/radxa_data/usb_gadget_init.sh"
@@ -210,17 +211,32 @@ def _load_cfg() -> dict:
     return cfg
 
 
-def _pick_udc() -> str:
-    """挑一个 UDC 控制器名，优先 *xhci*（车机连的那根，与 usb_gadget_init.sh/D2 对齐）。"""
+def _udc_busy_elsewhere(name: str) -> bool:
+    """该 UDC 是否被 tesla_usb 以外的 configfs gadget 占用（与 usb_gadget_init.sh 同规则，M188）。"""
     try:
-        names = os.listdir(UDC_CLASS_DIR)
+        gadgets = os.listdir(GADGET_BASE_DIR)
+    except OSError:
+        return False
+    for g in gadgets:
+        if g == GADGET_NAME:
+            continue
+        if _read_text(os.path.join(GADGET_BASE_DIR, g, "UDC")) == name:
+            return True
+    return False
+
+
+def _pick_udc() -> str:
+    """挑一个 UDC 控制器名：车机口优先（名字含 *xhci* 或 *dwc3*，与 usb_gadget_init.sh 同规则，
+    M188），跳过被其它 configfs gadget 占用的；都没有时退到任意第一个。"""
+    try:
+        names = sorted(os.listdir(UDC_CLASS_DIR))
     except OSError:
         return ""
     if not names:
         return ""
-    xhci = [u for u in names if "xhci" in u]
-    other = [u for u in names if "xhci" not in u]
-    return (xhci + other)[0]
+    free = [u for u in names if not _udc_busy_elsewhere(u)] or list(names)
+    car = [u for u in free if ("xhci" in u or "dwc3" in u)]
+    return (car + [u for u in free if u not in car])[0]
 
 
 # online 不可读告警节流（模块级；5 分钟内只提醒一次，避免每 3s 刷屏）
@@ -384,7 +400,9 @@ def _op_l1(target: str) -> tuple:
             time.sleep(2)
             with open(sc_path, "w") as f:
                 f.write("connect")
-            return True, "soft_connect 循环 (%s)" % target
+            # 写入成功 ≠ 链路恢复：回读 state 记入日志（M188）
+            st = _read_text("%s/%s/state" % (UDC_CLASS_DIR, target))
+            return True, "soft_connect 循环 (%s；回读 state=%s)" % (target, st or "(空)")
         except (OSError, IOError) as e:
             sc_err = str(e)
 
@@ -400,7 +418,8 @@ def _op_l1(target: str) -> tuple:
 
     bound = _read_text(UDC_FILE)
     if bound == target:
-        note = "UDC 重绑回 %s" % target
+        st = _read_text("%s/%s/state" % (UDC_CLASS_DIR, target))
+        note = "UDC 重绑回 %s（回读 state=%s）" % (target, st or "(空)")
         if sc_err:
             note += "（soft_connect 不可用: %s）" % sc_err
         return True, note
@@ -564,7 +583,21 @@ class UsbGuard(object):
     # 返回值约定：True=已实际执行（计入本故障期阶梯 + 重动作计数）；
     #            False=本轮未执行（让行/写失败），不计入、下一 tick 重试。
     def _do_l1(self, snap: dict) -> bool:
-        target = snap["udc"] or _pick_udc()
+        want = _pick_udc()
+        if snap["udc"] and want and snap["udc"] != want:
+            # 绑错 UDC（M188）：gadget 绑到了非车机口的控制器（如 4100000），
+            # soft_connect 只会打在那个错口上空转；直接完整重绑，让
+            # usb_gadget_init.sh（修复后的 get_udc）选回 *xhci* 车机口。
+            logger.warning("L1 检测到 UDC 绑错（当前=%s，应为=%s）→ 改为完整重绑",
+                           snap["udc"], want)
+            ok = self._do_l2(snap)
+            # 实际执行的是 L2：tick() 收到 True 只会记 "L1" 且不计重动作
+            # （L1 不在 HEAVY_STAGES）→ 下一 tick 会立刻再跑一次 restart，
+            # 且熔断少计一次。这里补记 L2 + 重动作时间（M188 交叉审查 blocker）。
+            self.stages_done.add("L2")
+            self.heavy_action_times.append(time.time())
+            return ok
+        target = snap["udc"] or want
         logger.warning("L1 触发：轻量重绑（目标 UDC=%s, state=%s）",
                        target or "(无)", snap["state"] or "(空)")
         if DRY_RUN:
